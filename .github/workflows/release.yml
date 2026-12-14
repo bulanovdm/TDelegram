@@ -43,10 +43,10 @@ jobs:
       latest: ${{ steps.release.outputs.latest }}
       docker_tags: ${{ steps.release.outputs.docker_tags }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # every tag, to tell whether a newer release exists
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install packaging
@@ -58,7 +58,7 @@ jobs:
             --image "ghcr.io/${GITHUB_REPOSITORY,,}" \
             --notes "$RUNNER_TEMP/notes.md" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: notes
           path: ${{ runner.temp }}/notes.md
@@ -67,8 +67,8 @@ jobs:
     needs: [verify, check]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -92,7 +92,7 @@ jobs:
           "$RUNNER_TEMP/relcheck/bin/python" -c \
             "from tdelegram import safety; assert safety.verdict('sendMessage') == 'write'; print('gate ok')"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -116,7 +116,7 @@ jobs:
     permissions:
       id-token: write # the OIDC token that stands in for an API token
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
@@ -135,11 +135,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: notes
 
