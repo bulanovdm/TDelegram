@@ -41,6 +41,12 @@ phone and expires in minutes. Ask them to run `tdelegram auth login` in their ow
 terminal, then re-check `auth status`. Do not retry in a loop — the handshake
 sits waiting on stdin you do not control.
 
+When clearing the unattended steps fails at TDLib itself, `auth status` also
+carries an `error` field naming the real reason (for example a rejected
+database key or invalid API credentials) and `needs` repeats it — trust that
+over guessing from the state name. The same failure during `auth login`
+surfaces immediately rather than as a timeout.
+
 Credentials resolve in order: explicit → environment → OS keychain → a `0600`
 file → prompt. So exporting `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` for a single
 command is enough; you never need to write them anywhere.
@@ -103,7 +109,10 @@ lookups and the session list go to the server; give them longer:
 
 `FloodWait` means Telegram is throttling the account.
 
-- **Reads retry automatically** with bounded backoff. `--no-retry` disables it.
+- **Reads retry automatically**, sleeping Telegram's hinted delay in full
+  (underscore forms like `FLOOD_WAIT_27` parse too) within a cumulative budget
+  (`max_total_wait`, default 60s): a hint that does not fit what is left raises
+  `FloodWait` instead of being slept through in slices. `--no-retry` disables it.
 - **Writes always raise.** This is deliberate: re-sending a write after a flood
   wait is how people double-post, so the decision is handed back. Do not wrap a
   write in a retry loop — tell the user how long the wait is
@@ -122,6 +131,8 @@ Reading a very large history in one pass is the usual cause. Narrow with
 | `Have no rights to send a message` | the account lacks permission in that chat |
 | `USER_IS_BLOCKED` | the recipient blocked the account |
 | `Can't get story archive in the chat` | that chat has no story archive you can read |
+| `Messages are always deleted for everyone in a chatTypeSupergroup/…` | `msg delete --only-for-me` in a supergroup, channel or secret chat: TDLib always revokes there, so the local-only delete is refused before dispatch instead of deleting for everyone under a safer name |
+| `forwardMessages returned no messages` / a `failures` list from `msg forward` (exit 1) | TDLib confirmed no copy, or only some: exit 1 with the undelivered copies under `failures` is a partial forward, not a success to retry blindly |
 
 Message ids are unique **per chat**, so an id from one chat means nothing in
 another. Always carry `chat_id` alongside `message_id`.
@@ -168,6 +179,10 @@ topic together; list them first with `tdelegram topic list <chat>`.
 If formatting vanished with no error, this is why. `--parse-mode html` accepts
 `<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<pre>`, `<a href>` and is easier to get
 right when generating markup programmatically.
+
+Markup TDLib itself refuses is different: the parse now fails with an error
+(exit 1) *before* anything is sent, rather than sending the markup source as a
+literal plain-text message.
 
 Reserved characters must be escaped in MarkdownV2. When the text is user-
 supplied and you only want it sent verbatim, send it with no `--parse-mode` at

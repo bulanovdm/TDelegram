@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from typing import Any
 
 from tdelegram import safety
@@ -19,7 +20,7 @@ from tdelegram.errors import (
     should_retry_read,
     sleep_retry,
 )
-from tdelegram.loop import loop_for
+from tdelegram.loop import register_client
 from tdelegram.transport import Transport
 
 UpdateHandler = Callable[[dict[str, Any]], None]
@@ -29,6 +30,22 @@ UpdateHandler = Callable[[dict[str, Any]], None]
 # latest of each is kept for `latest_update()` to read after the fact.
 REMEMBERED_UPDATES = frozenset(
     {"updateChatFolders", "updateConnectionState", "updateSpeechRecognitionTrial"}
+)
+
+# The only methods `send_request` may carry: the authorization handshake,
+# which has to run before there is a verdict to gate on. Everything else goes
+# through `call()`, so there is exactly one ungated path and it cannot be
+# pointed at an ordinary -- let alone destructive -- TDLib function.
+AUTH_HANDSHAKE_METHODS = frozenset(
+    {
+        "getAuthorizationState",
+        "setTdlibParameters",
+        "setAuthenticationPhoneNumber",
+        "setAuthenticationEmailAddress",
+        "checkAuthenticationCode",
+        "checkAuthenticationEmailCode",
+        "checkAuthenticationPassword",
+    }
 )
 
 
@@ -51,10 +68,7 @@ class TelegramClient:
         default_timeout: float = 30.0,
     ) -> None:
         self._transport = transport
-        self._loop = loop_for(transport)
-        self._loop.start()
-        self._client_id = transport.create_client_id()
-        self._subscriber = self._loop.ensure_client(self._client_id)
+        self._loop, self._client_id, self._subscriber = register_client(transport)
         self._retry = retry_policy or RetryPolicy()
         self._default_timeout = default_timeout
         self._closed = False
@@ -78,7 +92,19 @@ class TelegramClient:
 
     # -- low-level -----------------------------------------------------
     def send_request(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Send without safety gate or error mapping (used by auth handshake)."""
+        """Send without safety gate or error mapping (auth handshake only).
+
+        Restricted to the authorization handshake methods: this path exists
+        because login must happen before any verdict can be evaluated, and it
+        must not become a second, weaker gate for ordinary calls.
+        """
+        request = dict(request)
+        method = request.get("@type")
+        if method not in AUTH_HANDSHAKE_METHODS:
+            raise ValueError(
+                f"send_request is restricted to the authentication handshake; "
+                f"{method!r} must go through call() and its write gate."
+            )
         return self._loop.call(self._client_id, request, timeout=self._default_timeout)
 
     def execute(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -111,8 +137,25 @@ class TelegramClient:
         unless the matching allow flag is set. FloodWait auto-retries for
         reads only; writes always raise.
         """
-        request = {"@type": method, **(params or {})}
-        verdict = safety.verdict(method)
+        # The gate must authorize the exact request that goes on the wire.
+        # A top-level "@type" in params used to overwrite the gated method --
+        # call("getMe", {"@type": "deleteChatHistory", ...}) passed as a read
+        # and sent the destructive call -- so conflicting envelope metadata is
+        # rejected outright, and the remaining envelope keys (which the loop
+        # sets itself) are stripped rather than trusted from the caller.
+        # Snapshot nested options too. A concurrent change after evaluation
+        # must not turn an approved free send into a paid one.
+        supplied = deepcopy(dict(params or {}))
+        declared = supplied.pop("@type", None)
+        if declared is not None and declared != method:
+            raise ValueError(
+                f"params declare @type {declared!r} but the call names {method!r}: "
+                "refusing to authorize one method and send another."
+            )
+        supplied.pop("@extra", None)
+        supplied.pop("@client_id", None)
+        request = {"@type": method, **supplied}
+        verdict = safety.verdict(method, request)
         if verdict == "write" and not allow_write:
             from tdelegram.errors import WriteConfirmationRequired
 
@@ -121,22 +164,33 @@ class TelegramClient:
             from tdelegram.errors import DestructiveConfirmationRequired
 
             raise DestructiveConfirmationRequired(method, request)
+        if method == "deleteMessages" and request.get("revoke") not in (True, 1):
+            # Raw CLI and MCP calls also reach this path. An omitted revoke
+            # defaults to false and cannot promise a local deletion everywhere.
+            from tdelegram.api.messages import check_delete_only_for_self
+
+            ids = request.get("message_ids")
+            if not isinstance(ids, (list, tuple)) or not ids or not request.get("chat_id"):
+                raise ValueError("Local deletion requires a chat id and message ids.")
+            check_delete_only_for_self(self, int(request["chat_id"]), [int(mid) for mid in ids])
         effective_timeout = self._default_timeout if timeout is None else timeout
         attempt = 0
+        waited = 0.0
         while True:
             raw = self._loop.call(self._client_id, request, timeout=effective_timeout)
             if raw.get("@type") == "error":
                 err = from_td_error(raw, method)
-                if (
-                    isinstance(err, FloodWait)
-                    and verdict == "read"
-                    and not self._no_retry
-                    and should_retry_read(err, attempt, self._retry)
-                ):
+                if isinstance(err, FloodWait) and verdict == "read" and not self._no_retry:
                     delay = self._retry.delay_for(attempt, err.retry_after)
-                    sleep_retry(min(delay, 5.0))
-                    attempt += 1
-                    continue
+                    if should_retry_read(err, attempt, self._retry, waited, delay):
+                        # The server's hinted delay, in full: capping it at a
+                        # few seconds (as this used to) retries into the rate
+                        # limit instead of waiting it out. Cumulative wait is
+                        # bounded by max_total_wait; beyond it, FloodWait.
+                        sleep_retry(delay)
+                        waited += delay
+                        attempt += 1
+                        continue
                 raise err
             return raw
 
@@ -208,7 +262,9 @@ class TelegramClient:
                     if state == "authorizationStateClosed":
                         break
         finally:
-            pass
+            # Unregister even when the close handshake timed out: the loop
+            # must not retain a closed client (and its handlers) forever.
+            self._loop.remove_client(self._client_id)
 
     def __enter__(self) -> TelegramClient:
         return self

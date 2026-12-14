@@ -7,6 +7,8 @@ name: docker
 # Tags, and what moves them (RELEASING.md has the whole scheme):
 #
 #   push to main            main, sha-<commit>
+#   manual branch build     branch-<name> (never a bare branch name: it could
+#                           collide with a release version or `latest`)
 #   release v1.2.3          1.2.3, and 1.2, 1 and latest where it is the newest
 #   pre-release v1.3.0rc1   1.3.0rc1
 #
@@ -62,11 +64,16 @@ jobs:
             tags="$RELEASE_TAGS"
           elif [[ "$GITHUB_REF" == refs/heads/* ]]; then
             # A branch name becomes a tag once what a tag cannot hold is a dash.
-            version="$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9_.-' '-')"
-            version="${version:0:128}"
-            tags="$version"
+            branch="$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9_.-' '-')"
             if [[ "$GITHUB_REF_NAME" == "$DEFAULT_BRANCH" ]]; then
-              tags+=" sha-${GITHUB_SHA::7}"
+              version="${branch:0:128}"
+              tags="$version sha-${GITHUB_SHA::7}"
+            else
+              # A manually built branch image must never be able to collide
+              # with a release version (1.2.3) or a floating tag (latest, 1):
+              # a branch literally named "latest" would otherwise claim it.
+              version="branch-${branch:0:121}"
+              tags="$version"
             fi
           else
             echo "::error::Release images are published by release.yml. Run this on a branch." >&2
@@ -141,6 +148,11 @@ jobs:
           docker run --rm --entrypoint python "$IMAGE@$DIGEST" \
             -c "from tdelegram import mcp_server; print('mcp sdk ok')"
           docker run --rm "$IMAGE@$DIGEST" mcp --help > /dev/null
+          # The native library itself must load: none of the checks above
+          # touch libtdjson, so a broken or missing .so used to pass the
+          # smoke test and fail on a user's first real command.
+          docker run --rm --entrypoint python "$IMAGE@$DIGEST" \
+            -c "from tdelegram.config import discover_library; from tdelegram.transport import TdJsonTransport; TdJsonTransport(discover_library()); print('libtdjson ok')"
 
       - name: Export the digest
         # The filename is the bare hex: upload-artifact rejects a colon, so the

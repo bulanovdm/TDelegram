@@ -38,13 +38,21 @@ def links_of(value: dict[str, Any] | None) -> list[str]:
             if url:
                 links.append(str(url))
         elif etype.get("@type") == "textEntityTypeUrl":
-            offset = entity.get("offset", 0)
-            length = entity.get("length", 0)
+            # Entity offsets are UTF-16 code units, not Python indices: an
+            # emoji before the URL shifted the slice this used to take.
+            from tdelegram.entities import utf16_to_python_index
+
             text = formatted_text(value)
             try:
-                link = text[int(offset) : int(offset) + int(length)]
-            except (ValueError, TypeError, IndexError):
+                offset = int(entity.get("offset", 0))
+                length = int(entity.get("length", 0))
+            except (ValueError, TypeError):
                 continue
+            start = utf16_to_python_index(text, offset)
+            end = utf16_to_python_index(text, offset + length)
+            if start is None or end is None:
+                continue
+            link = text[start:end]
             if link:
                 links.append(link)
     return links

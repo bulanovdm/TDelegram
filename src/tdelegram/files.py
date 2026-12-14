@@ -32,17 +32,29 @@ def download(
         {"file_id": file_id, "priority": 1, "offset": 0, "limit": 0, "synchronous": True},
         timeout=timeout,
     )
-    # Synchronous mode already blocks; optionally confirm local path exists.
-    if wait_for_completion:
-        deadline = time.monotonic() + min(30.0, timeout)
-        while time.monotonic() < deadline:
-            local = (result.get("local") or {}) if isinstance(result, dict) else {}
-            if local.get("is_downloading_completed"):
-                break
-            if local.get("path"):
-                break
-            time.sleep(0.2)
-    return result
+    if not wait_for_completion:
+        return result
+    # A path is not a completed download: TDLib reports the local path while
+    # bytes are still arriving. Poll fresh file state until TDLib confirms
+    # completion, and say so plainly when the deadline passes -- returning a
+    # partial file as downloaded is how a truncated export looked complete.
+    # (This used to re-examine the same immutable first response, and break
+    # out on the mere presence of a path.)
+    deadline = time.monotonic() + timeout
+    current = result
+    while True:
+        local = (current.get("local") or {}) if isinstance(current, dict) else {}
+        if local.get("is_downloading_completed"):
+            return current
+        if time.monotonic() >= deadline:
+            raise TelegramTimeoutError(
+                f"Downloading file {file_id} did not complete within {timeout:g}s "
+                f"(is_downloading_active={local.get('is_downloading_active')}, "
+                f"is_downloading_completed={local.get('is_downloading_completed')}). "
+                "No complete file is available at the reported path."
+            )
+        time.sleep(0.2)
+        current = client.call("getFile", {"file_id": file_id}, timeout=timeout)
 
 
 def send_file(
@@ -99,7 +111,14 @@ class SendWatch:
     sendMessage so that an update arriving ahead of the answer is not missed.
     """
 
-    KINDS = frozenset({"updateMessageSendSucceeded", "updateMessageSendFailed", "updateFile"})
+    KINDS = frozenset(
+        {
+            "updateMessageSendSucceeded",
+            "updateMessageSendFailed",
+            "updateFile",
+            "updateDeleteMessages",
+        }
+    )
 
     def __init__(self, client: TelegramClient) -> None:
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -138,6 +157,15 @@ def _is_ours(event: dict[str, Any], pending_message_id: int, chat_id: int) -> bo
     return chat is None or chat == chat_id
 
 
+def _permanent_deletion(event: dict[str, Any], chat_id: int) -> bool:
+    return (
+        event.get("@type") == "updateDeleteMessages"
+        and event.get("chat_id") == chat_id
+        and event.get("is_permanent") is True
+        and not event.get("from_cache")
+    )
+
+
 def wait_for_send(
     client: TelegramClient,
     pending_message_id: int,
@@ -169,6 +197,11 @@ def wait_for_send(
             return {"status": "sent", "message": event.get("message") or {}}
         if etype == "updateMessageSendFailed" and _is_ours(event, pending_message_id, chat_id):
             return {"status": "failed", "error": event.get("error")}
+        if _permanent_deletion(event, chat_id) and pending_message_id in event["message_ids"]:
+            return {
+                "status": "failed",
+                "error": {"code": 0, "message": "Message permanently deleted before delivery."},
+            }
         if etype == "updateFile" and file_id is not None:
             file = event.get("file") or {}
             so_far = (file.get("remote") or {}).get("uploaded_size") or 0
@@ -176,6 +209,71 @@ def wait_for_send(
                 uploaded = so_far
                 deadline = time.monotonic() + timeout
     return {"status": "pending", "message_id": pending_message_id}
+
+
+def wait_for_forwards(
+    pending_ids: list[int],
+    to_chat_id: int,
+    *,
+    timeout: float,
+    watch: SendWatch,
+) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
+    """Correlate each forwarded copy with its own send outcome.
+
+    Returns (confirmed by pending id, failures). A permanent deletion update
+    for a pending copy is a failure, not a confirmation: the copy was removed
+    before Telegram ever delivered it. Raises TelegramTimeoutError naming
+    what is still pending when the deadline passes.
+    """
+    pending = set(pending_ids)
+    confirmed: dict[int, dict[str, Any]] = {}
+    failures: list[dict[str, Any]] = []
+    deadline = time.monotonic() + timeout
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        event = watch.next(min(1.0, remaining))
+        if event is None:
+            continue
+        etype = event.get("@type")
+        if _permanent_deletion(event, to_chat_id):
+            for mid in event.get("message_ids") or []:
+                if mid in pending:
+                    pending.discard(mid)
+                    failures.append(
+                        {
+                            "old_message_id": mid,
+                            "error": {
+                                "code": 0,
+                                "message": "the forwarded copy was permanently deleted "
+                                "before delivery was confirmed",
+                            },
+                        }
+                    )
+            continue
+        old = event.get("old_message_id")
+        if not isinstance(old, int) or old not in pending:
+            continue
+        if etype == "updateMessageSendSucceeded" and _is_ours(event, old, to_chat_id):
+            pending.discard(old)
+            confirmed[old] = event.get("message") or {}
+        elif etype == "updateMessageSendFailed" and _is_ours(event, old, to_chat_id):
+            pending.discard(old)
+            raw_error = event.get("error") or {}
+            err = from_td_error(raw_error, "forwardMessages")
+            failures.append(
+                {
+                    "old_message_id": old,
+                    "error": {"code": err.code, "message": err.message},
+                }
+            )
+    if pending:
+        raise TelegramTimeoutError(
+            f"Telegram did not confirm {len(pending)} forwarded message(s) "
+            f"(pending ids {sorted(pending)}) within {timeout:g}s."
+        )
+    return confirmed, failures
 
 
 def send_and_wait(

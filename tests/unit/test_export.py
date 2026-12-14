@@ -114,8 +114,41 @@ def test_an_interrupted_catch_up_does_not_leave_a_gap(
     history.add(5, 6, 7, 8, 9)
     stopped = export.export_chat(client, "archive", tmp_path, maximum=2)
     assert stopped["written"] == 2 and stopped["newest_id"] == 4, "the gap is still open"
+    assert stopped["complete"] is False, "a saved gap is not a complete export"
+    persisted = json.loads((tmp_path / export.STATE).read_text())
+    assert persisted["complete"] is False and persisted["upper"]
     resumed = export.export_chat(client, "archive", tmp_path)
     assert resumed["written"] == 3 and resumed["newest_id"] == 9
+    assert sorted(_ids(tmp_path)) == list(range(1, 10))
+
+
+def test_a_stalled_walk_is_not_the_beginning_of_history(
+    client: TelegramClient, transport: FakeTransport, tmp_path: Path
+) -> None:
+    """A repeated page ends the walk without proving the beginning was reached."""
+    messages = {mid: _message(mid) for mid in range(1, 10)}
+    transport.add_simple_response(
+        "searchPublicChat",
+        {"@type": "chat", "id": CHAT_ID, "title": "Archive me",
+         "type": {"@type": "chatTypeSupergroup", "supergroup_id": 1234}},
+    )
+    stalled = {"on": True}
+
+    def _page(request: dict[str, Any]) -> dict[str, Any]:
+        start = request["from_message_id"]
+        if stalled["on"] and start == 5:
+            # The same page again: nothing fresh, so the walk stops here.
+            return {"@type": "messages", "messages": [messages[m] for m in (7, 6, 5)]}
+        ids = sorted((m for m in messages if start == 0 or m <= start), reverse=True)
+        return {"@type": "messages", "messages": [messages[m] for m in ids[:3]]}
+
+    transport.add_response(lambda r: r.get("@type") == "getChatHistory", _page)
+    first = export.export_chat(client, "archive", tmp_path)
+    assert first["complete"] is False, "a stall is not the end of the history"
+    assert sorted(_ids(tmp_path)) == [5, 6, 7, 8, 9]
+    stalled["on"] = False
+    second = export.export_chat(client, "archive", tmp_path)
+    assert second["complete"] is True
     assert sorted(_ids(tmp_path)) == list(range(1, 10))
 
 
@@ -257,3 +290,60 @@ def test_an_interrupted_write_is_not_skipped_on_resume(
     monkeypatch.setattr(export._Writer, "write", original)
     export.export_chat(client, "archive", tmp_path)
     assert sorted(_ids(tmp_path)) == [1, 2, 3, 4, 5], "a message was lost to the interruption"
+
+
+def test_resume_catches_arrivals_above_the_interrupted_run(client, transport, tmp_path) -> None:
+    history = History(transport, 4)
+    export.export_chat(client, "archive", tmp_path)
+    history.add(5, 6, 7, 8)
+    export.export_chat(client, "archive", tmp_path, maximum=2)
+    history.add(9, 10)
+    summary = export.export_chat(client, "archive", tmp_path)
+    assert summary["complete"] is True and summary["newest_id"] == 10
+    assert sorted(_ids(tmp_path)) == list(range(1, 11))
+
+
+def test_a_stalled_catch_up_does_not_skip_the_gap(client, transport, tmp_path) -> None:
+    class StallingHistory(History):
+        stalled = False
+
+        def _page(self, request: dict[str, Any]) -> dict[str, Any]:
+            if self.stalled and request["from_message_id"] == 7:
+                return {"@type": "messages", "messages": [self.messages[i] for i in (9, 8, 7)]}
+            return super()._page(request)
+
+    history = StallingHistory(transport, 4)
+    export.export_chat(client, "archive", tmp_path)
+    history.add(5, 6, 7, 8, 9)
+    history.stalled = True
+    summary = export.export_chat(client, "archive", tmp_path)
+    assert summary["complete"] is False and summary["newest_id"] == 4
+    history.stalled = False
+    assert export.export_chat(client, "archive", tmp_path)["complete"] is True
+    assert sorted(_ids(tmp_path)) == list(range(1, 10))
+
+
+def test_old_checkpoint_resumes_without_losing_arrivals_or_repeating_the_gap(
+    transport, client, tmp_path, monkeypatch
+) -> None:
+    history = History(transport, 3)
+    export.export_chat(client, "archive", tmp_path)
+    history.add(4, 5, 6, 7)
+    export.export_chat(client, "archive", tmp_path, maximum=2)
+    checkpoint = tmp_path / export.STATE
+    state = json.loads(checkpoint.read_text())
+    state.pop("older_complete")
+    state["complete"] = True  # the previous release could set this with an open upper gap
+    checkpoint.write_text(json.dumps(state))
+    history.add(8)
+    monkeypatch.setattr(export, "CHECKPOINT_EVERY", 1)
+    summary = export.export_chat(client, "archive", tmp_path)
+    assert summary["complete"] and summary["written"] == 3
+    assert sorted(_ids(tmp_path)) == list(range(1, 9))
+
+
+def test_nonpositive_export_limit_does_not_touch_the_destination(client, tmp_path) -> None:
+    destination = tmp_path / "export"
+    with pytest.raises(ValueError, match="positive"):
+        export.export_chat(client, "archive", destination, maximum=0)
+    assert not destination.exists()

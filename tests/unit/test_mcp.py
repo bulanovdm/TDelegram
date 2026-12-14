@@ -245,14 +245,14 @@ def test_a_destructive_call_needs_confirm_and_the_method_name(
 def test_a_viewed_message_is_a_write_to_this_server(
     world: FakeTransport, client: TelegramClient
 ) -> None:
-    """The registry says viewMessages is a read; the sender sees a read receipt."""
+    """viewMessages is a write in the shared registry; the sender sees a read receipt."""
     refused = call(server_for(client), "tdelegram_call", request=VIEW_REQUEST)
     assert refused.is_error and payload(refused)["error"]["code"] == 403
 
     server = server_for(client, WRITES)
     preview = payload(call(server, "tdelegram_call", request=VIEW_REQUEST))
     assert preview["status"] == "confirmation_required"
-    assert "read receipt" in preview["note"]
+    assert "read receipt" in preview["reason"]
     assert "viewMessages" not in sent(world)
 
     call(server, "tdelegram_call", request=VIEW_REQUEST, confirm=True)
@@ -315,6 +315,70 @@ def test_a_raw_write_previews_then_runs(world: FakeTransport, client: TelegramCl
     assert "sendMessage" not in sent(world)
     call(server, "tdelegram_call", request=SEND_REQUEST, confirm=True)
     assert "sendMessage" in sent(world)
+
+
+PAID_SEND_REQUEST = {
+    "@type": "sendMessage",
+    "chat_id": 42,
+    "options": {"@type": "messageSendOptions", "paid_message_star_count": 5},
+    "input_message_content": {"@type": "inputMessageText", "text": TEXT},
+}
+
+
+def test_a_raw_paid_send_is_destructive_to_this_server(
+    world: FakeTransport, client: TelegramClient
+) -> None:
+    """A WRITES server must not spend Stars on confirm alone."""
+    refused = call(
+        server_for(client, WRITES), "tdelegram_call", request=PAID_SEND_REQUEST, confirm=True
+    )
+    assert refused.is_error and "--allow-destructive" in payload(refused)["error"]["message"]
+    assert "sendMessage" not in sent(world)
+
+    server = server_for(client, EVERYTHING)
+    stopped = payload(call(server, "tdelegram_call", request=PAID_SEND_REQUEST, confirm=True))
+    assert stopped["status"] == "confirmation_required"
+    assert stopped["verdict"] == "destructive"
+    assert "sendMessage" not in sent(world)
+    done = call(
+        server,
+        "tdelegram_call",
+        request=PAID_SEND_REQUEST,
+        confirm=True,
+        confirm_method="sendMessage",
+    )
+    assert not done.is_error
+    assert "sendMessage" in sent(world)
+
+
+def test_delete_messages_targets_the_previewed_chat_not_a_reresolved_one(
+    world: FakeTransport, client: TelegramClient
+) -> None:
+    """Regression: destructive() re-resolved @username after confirmation."""
+    seen: list[int] = []
+
+    def _resolve(request: dict[str, Any]) -> dict[str, Any]:
+        seen.append(1)
+        return {"@type": "chat", "id": 111 if len(seen) == 1 else 222}
+
+    world.add_response(lambda r: r.get("@type") == "searchPublicChat", _resolve)
+    server = server_for(client, EVERYTHING)
+    preview = payload(
+        call(server, "delete_messages", chat="@somechat", message_ids=[9], confirm=True)
+    )
+    assert preview["status"] == "confirmation_required"
+    done = call(
+        server,
+        "delete_messages",
+        chat="@somechat",
+        message_ids=[9],
+        confirm=True,
+        confirm_method="deleteMessages",
+    )
+    assert not done.is_error
+    request = [req for _, req in world.sent if req.get("@type") == "deleteMessages"][0]
+    assert request["chat_id"] == 111
+    assert len(seen) == 1, "the username was resolved once, before the gate"
 
 
 def test_a_raw_request_that_does_not_match_the_schema_is_refused(
@@ -823,3 +887,150 @@ def test_stdout_carries_only_the_protocol_and_the_flags_set_the_tools(
     if withholds:
         assert withholds not in names
     assert err == "", "the server logged to stderr on a clean run"
+
+
+# -- unread truncation, mark-read preview, auth invalidation -------------------
+
+
+def _script_unread(transport: FakeTransport) -> None:
+    chats = {
+        42: {"unread_count": 3, "last_read_inbox_message_id": 0},
+        43: {"unread_count": 1, "last_read_inbox_message_id": 0},
+    }
+    by_chat = {42: [_message(mid) for mid in (10, 9, 8)], 43: [_message(20)]}
+    for messages in by_chat.values():
+        for message in messages:
+            message["chat_id"] = 42 if message["id"] != 20 else 43
+
+    def _chat(request: dict[str, Any]) -> dict[str, Any]:
+        chat_id = request["chat_id"]
+        return {
+            "@type": "chat",
+            "id": chat_id,
+            "title": f"chat {chat_id}",
+            "type": {"@type": "chatTypePrivate", "user_id": 7},
+            "notification_settings": {"use_default_mute_for": False, "mute_for": 0},
+            **chats[chat_id],
+        }
+
+    def _history(request: dict[str, Any]) -> dict[str, Any]:
+        start = request["from_message_id"]
+        pool = by_chat[request["chat_id"]]
+        page = [m for m in pool if start == 0 or m["id"] <= start]
+        return {"@type": "messages", "messages": page}
+
+    transport.add_simple_response("getChats", {"@type": "chats", "chat_ids": [42, 43]})
+    transport.add_response(lambda r: r.get("@type") == "getChat", _chat)
+    transport.add_response(lambda r: r.get("@type") == "getChatHistory", _history)
+    transport.add_simple_response(
+        "getUser", {"@type": "user", "id": 7, "first_name": "Ada", "last_name": ""}
+    )
+
+
+def test_get_unread_reports_what_the_caps_hid(
+    transport: FakeTransport, client: TelegramClient
+) -> None:
+    _script_unread(transport)
+    server = server_for(client)
+    capped = payload(call(server, "get_unread", chats=1, per_chat=2))
+    assert capped["count"] == 2
+    assert capped["truncated"] is True
+    assert capped["truncated_messages"] is True, "2 of 3 unread shown"
+    assert capped["truncated_chats"] is True, "a second unread chat exists past the cap"
+
+    exact = payload(call(server, "get_unread", chats=2, per_chat=3))
+    assert exact["count"] == 4
+    assert exact["truncated"] is False
+    assert exact["truncated_chats"] is False and exact["truncated_messages"] is False
+
+
+def test_mark_chat_read_previews_the_actual_message_ids(
+    world: FakeTransport, client: TelegramClient
+) -> None:
+    server = server_for(client, WRITES)
+    preview = payload(call(server, "mark_chat_read", chat="42"))
+    assert preview["status"] == "confirmation_required"
+    assert preview["preview"]["message_ids"] == [3]
+    assert "viewMessages" not in sent(world)
+    assert "openChat" not in sent(world), "planning the mark sends nothing visible"
+
+    done = payload(call(server, "mark_chat_read", chat="42", confirm=True))
+    assert done["marked"] is True and done["message_ids"] == [3]
+    request = [r for _, r in world.sent if r.get("@type") == "viewMessages"][0]
+    assert request["message_ids"] == [3]
+
+
+def test_mark_chat_read_reports_when_there_is_nothing_to_mark(
+    transport: FakeTransport, client: TelegramClient
+) -> None:
+    transport.add_simple_response("getChat", {"@type": "chat", "id": 42, "title": "Empty"})
+    transport.add_simple_response("getChatHistory", {"@type": "messages", "messages": []})
+    done = payload(call(server_for(client, WRITES), "mark_chat_read", chat="42", confirm=True))
+    assert done["marked"] is False and done["message_ids"] == []
+    assert "viewMessages" not in sent(transport)
+
+
+def test_a_401_invalidates_the_cached_client(
+    transport: FakeTransport, client: TelegramClient
+) -> None:
+    """After the session dies, auth_status must not keep reporting authorized."""
+    transport.add_simple_response(
+        "getMe", {"@type": "error", "code": 401, "message": "AUTH_KEY_UNREGISTERED"}
+    )
+    opened: list[int] = []
+    released: list[int] = []
+
+    def opener(ctx: Ctx) -> Any:
+        opened.append(1)
+        if len(opened) == 1:
+            return client, lambda: released.append(1)
+        raise NotAuthorized(
+            {"@type": "authorizationStateWaitPhoneNumber", "needs": "a phone number"}
+        )
+
+    server = build_server(ClientSession(Ctx(), opener=opener), READ_ONLY)
+    failed = call(server, "get_me")
+    assert failed.is_error and payload(failed)["error"]["code"] == 401
+    assert released == [1], "the dead client was released, lock and all"
+    status = payload(call(server, "auth_status"))
+    assert status["authorized"] is False
+    assert len(opened) == 2, "auth_status reopened instead of trusting the cache"
+
+
+def test_mark_read_does_not_include_unpreviewed_arrivals(transport, client) -> None:
+    newest = [4]
+    transport.add_simple_response("getChat", {"@type": "chat", "id": 42})
+    transport.add_response(
+        lambda r: r["@type"] == "getChatHistory",
+        lambda r: {"@type": "messages", "messages": [_message(newest[0])]},
+    )
+    server = server_for(client, WRITES)
+    preview = payload(call(server, "mark_chat_read", chat="42"))
+    assert preview["preview"]["message_ids"] == [4]
+    newest[0] = 5
+    done = payload(call(server, "mark_chat_read", chat="42", confirm=True))
+    assert done["message_ids"] == [4]
+    assert payload(call(server, "mark_chat_read", chat="42"))["preview"]["message_ids"] == [5]
+
+
+def test_send_keeps_the_chat_from_the_preview(transport, client) -> None:
+    destinations = iter((111, 222))
+    transport.add_response(
+        lambda r: r["@type"] == "searchPublicChat",
+        lambda r: {"@type": "chat", "id": next(destinations)},
+    )
+    server = server_for(client, WRITES)
+    args = {"chat": "@moved", "text": "hello"}
+    assert payload(call(server, "send_message", **args))["preview"]["chat_id"] == 111
+    assert not call(server, "send_message", **args, confirm=True).is_error
+    assert [r["chat_id"] for _, r in transport.sent if r["@type"] == "sendMessage"] == [111]
+
+
+def test_numeric_string_spending_requires_destructive_policy(world, client) -> None:
+    request = {
+        **SEND_REQUEST,
+        "options": {"@type": "messageSendOptions", "paid_message_star_count": "10"},
+    }
+    result = call(server_for(client, WRITES), "tdelegram_call", request=request, confirm=True)
+    assert result.is_error and payload(result)["error"]["code"] == 403
+    assert "sendMessage" not in sent(world)

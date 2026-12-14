@@ -301,16 +301,47 @@ tdelegram proxy ping 1 && tdelegram auth login
 Library:
 
 ```python
+from tdelegram.auth import ConsoleCredentialProvider, run_auth
 from tdelegram.client import TelegramClient
+from tdelegram.config import default_base_dir, discover_library
 from tdelegram.transport import TdJsonTransport
-from tdelegram.config import discover_library
-from tdelegram.api import chats, messages
+from tdelegram.api import chats
 
-transport = TdJsonTransport(discover_library())
-with TelegramClient(transport) as client:
+profile = default_base_dir() / "profiles" / "default"
+(profile / "tdlib").mkdir(parents=True, exist_ok=True)
+(profile / "files").mkdir(parents=True, exist_ok=True)
+with TelegramClient(TdJsonTransport(discover_library())) as client:
+    # Not optional: TDLib parameters live on the client instance, not in the
+    # saved session, so every process replays the handshake before any call
+    # works. Skip this and every call fails with "Initialization parameters
+    # are needed".
+    run_auth(
+        client,
+        ConsoleCredentialProvider(
+            base_dir=default_base_dir(),
+            profile_dir=profile,
+            database_directory=profile / "tdlib",
+        ),
+        database_directory=str(profile / "tdlib"),
+        files_directory=str(profile / "files"),
+    )
+    client.wait_until_synced(30)  # optional: reads are current once caught up
     for chat in chats.iter_list(client, scope="main", maximum=10):
         print(chat["title"])
 ```
+
+Mutating library calls are gated the same way as the CLI: pass
+`allow_write=True` (and `allow_destructive=True` for destructive methods)
+only for a call a person has approved — otherwise the call raises a
+confirmation error instead of running. Note the stricter tiers: deleting
+messages is destructive even with `revoke=False`, visible reads such as
+`viewMessages` are writes, and a request that spends Telegram Stars
+(`paid_message_star_count > 0`, `allow_paid_broadcast`, a refund) is
+destructive however ordinary its method looks. Saved phone numbers, login
+emails and database keys are stored per profile; application credentials
+(`api_id`/`api_hash`) are shared. A legacy shared database key is read only
+for a profile whose database already exists, and migrated to the
+per-profile entry once authorization succeeds with it.
 
 ## Layout
 

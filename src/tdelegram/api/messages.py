@@ -11,7 +11,7 @@ from tdelegram.client import TelegramClient
 from tdelegram.dates import parse_date
 from tdelegram.entities import parse_entities
 from tdelegram.files import confirmed_message, send_and_wait
-from tdelegram.paging import paginate
+from tdelegram.paging import history_pages, paginate
 
 
 def get(
@@ -46,6 +46,8 @@ def iter_history(
     from tdelegram.api.topics import topic_object
     from tdelegram.api.users import SenderNames
 
+    if maximum is not None and maximum <= 0:
+        raise ValueError(f"maximum must be positive, got {maximum!r}.")
     names = SenderNames(client)
     chat_id = resolve_id(client, chat_ref)
     since_ts = (
@@ -58,24 +60,10 @@ def iter_history(
         else parse_date(until if isinstance(until, str) else None, end_of_day=True)
     )
     _ = topic_object(topic_id, "forum")
-
-    def _fetch(cursor: int) -> tuple[list[dict[str, Any]], int | None]:
-        result = client.call(
-            "getChatHistory",
-            {
-                "chat_id": chat_id,
-                "from_message_id": cursor,
-                "offset": 0,
-                "limit": 100,
-                "only_local": False,
-            },
-        )
-        messages: list[dict[str, Any]] = result.get("messages", [])
-        if not messages:
-            return [], None
-        last = messages[-1].get("id")
-        nxt = last if isinstance(last, int) and last != cursor else None
-        return messages, nxt
+    # Forum topics page through getForumTopicHistory server-side instead of
+    # scanning the whole chat and filtering here (the filter below stays as
+    # a belt to that braces).
+    _fetch = history_pages(client, chat_id, topic_id=topic_id)
 
     def _stop(item: dict[str, Any]) -> bool:
         ts = item.get("date")
@@ -138,7 +126,7 @@ def send_options(
 
 def send(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     text: str,
     *,
     parse_mode: str | None = None,
@@ -189,7 +177,7 @@ def reply(
 
 def edit(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     message_id: int,
     text: str,
     *,
@@ -213,9 +201,52 @@ def edit(
     )
 
 
+# TDLib's contract for deleteMessages: `revoke` is "always true for
+# supergroups, channels and secret chats", whatever the caller passes. A
+# delete-only-for-me in one of those chats is therefore a delete-for-everyone
+# wearing a safer name, so it is refused before anything is dispatched.
+_REVOKE_ALWAYS_CHAT_TYPES = frozenset({"chatTypeSupergroup", "chatTypeSecret"})
+
+
+def check_delete_only_for_self(
+    client: TelegramClient, chat_id: int, message_ids: list[int]
+) -> None:
+    """Refuse a local-only deletion TDLib would apply to everyone.
+
+    Raises ValueError -- before any deleteMessages call -- when the chat type
+    always revokes, when the chat reports it cannot be deleted only for the
+    current user, or when a message's properties say it cannot be deleted
+    only for the current user. Refuse when eligibility cannot be verified.
+    """
+    chat = client.call("getChat", {"chat_id": chat_id})
+    chat_type = (chat.get("type") or {}).get("@type")
+    if chat_type in _REVOKE_ALWAYS_CHAT_TYPES:
+        raise ValueError(
+            f"Messages are always deleted for everyone in a {chat_type} chat, "
+            "so a delete-only-for-you there would delete them for all members. "
+            "Refusing; pass revoke (--only-for-me off) if that is intended."
+        )
+    if chat_type not in {"chatTypePrivate", "chatTypeBasicGroup"}:
+        raise ValueError("Cannot verify that this chat supports local-only deletion.")
+    if chat.get("can_be_deleted_only_for_self") is False:
+        raise ValueError(
+            "This chat cannot be deleted only for the current user; "
+            "a local-only deletion would not stay local. Refusing."
+        )
+    for message_id in message_ids:
+        props = client.call(
+            "getMessageProperties", {"chat_id": chat_id, "message_id": message_id}
+        )
+        if props.get("can_be_deleted_only_for_self") is not True:
+            raise ValueError(
+                f"Message {message_id} cannot be deleted only for the current "
+                "user while other users keep seeing it. Refusing."
+            )
+
+
 def delete(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     message_ids: list[int],
     *,
     revoke: bool = True,
@@ -223,6 +254,10 @@ def delete(
     allow_destructive: bool = False,
 ) -> dict[str, Any]:
     chat_id = resolve_id(client, chat_ref)
+    if not revoke and not (allow_write and allow_destructive):
+        # Refuse an impossible preview. The gate checks approved calls,
+        # including raw requests, just before sending.
+        check_delete_only_for_self(client, chat_id, list(message_ids))
     return client.call(
         "deleteMessages",
         {"chat_id": chat_id, "message_ids": message_ids, "revoke": revoke},
@@ -246,6 +281,8 @@ def iter_own_messages(
     """
     from tdelegram.paging import search_pages
 
+    if maximum is not None and maximum <= 0:
+        raise ValueError(f"maximum must be positive, got {maximum!r}.")
     chat_id = resolve_id(client, chat_ref)
     own_id = client.call("getMe", {}).get("id")
     if not isinstance(own_id, int):
@@ -296,6 +333,8 @@ def delete_in_batches(
     """
     from tdelegram.errors import InvalidRequest, TelegramPermissionError
 
+    if not revoke:
+        check_delete_only_for_self(client, chat_id, list(message_ids))
     refusals = (InvalidRequest, TelegramPermissionError)
     deleted, skipped = 0, []
     for start in range(0, len(message_ids), BATCH):
@@ -329,26 +368,92 @@ def delete_in_batches(
 
 def forward(
     client: TelegramClient,
-    from_chat: str,
-    to_chat: str,
+    from_chat: str | int,
+    to_chat: str | int,
     message_ids: list[int],
     *,
     allow_write: bool = False,
+    wait: bool = True,
+    timeout: float = 30.0,
 ) -> dict[str, Any]:
-    return client.call(
-        "forwardMessages",
-        {
-            "chat_id": resolve_id(client, to_chat),
-            "from_chat_id": resolve_id(client, from_chat),
-            "message_ids": message_ids,
-        },
-        allow_write=allow_write,
-    )
+    """Forward messages, waiting until Telegram confirms each copy by default.
+
+    TDLib answers at once with pending copies; returning then (as this used
+    to) reported success for a forward that later failed, or was deleted
+    before delivery. With `wait` each pending id is correlated with its own
+    send outcome through a SendWatch opened before the call: confirmed
+    copies come back under `messages` in request order, and any that failed
+    are reported under `failures` -- a partial forward is visible as such,
+    never as plain success. A forward TDLib answers with no messages at all
+    is an error, not an empty success. `wait=False` returns the pending
+    result at once, for a caller whose client stays open (the MCP server).
+    """
+    from tdelegram.errors import TelegramError
+    from tdelegram.files import SendWatch, wait_for_forwards
+
+    if not 1 <= len(message_ids) <= BATCH or any(
+        left >= right for left, right in zip(message_ids, message_ids[1:], strict=False)
+    ):
+        raise ValueError("Forward 1 to 100 message ids in strictly increasing order.")
+    if wait and timeout <= 0:
+        raise ValueError("The delivery timeout must be positive.")
+    to_chat_id = resolve_id(client, to_chat)
+    from_chat_id = resolve_id(client, from_chat)
+    params = {
+        "chat_id": to_chat_id,
+        "from_chat_id": from_chat_id,
+        "message_ids": message_ids,
+    }
+    if not wait:
+        return client.call("forwardMessages", params, allow_write=allow_write)
+    with SendWatch(client) as watch:
+        result = client.call("forwardMessages", params, allow_write=allow_write)
+        pending = result.get("messages")
+        if not isinstance(pending, list):
+            raise TelegramError(
+                0,
+                "forwardMessages returned no messages; the forward was not confirmed",
+                "forwardMessages",
+            )
+        if not pending:
+            raise TelegramError(
+                0,
+                "forwardMessages returned an empty message list; "
+                "the forward was not confirmed",
+                "forwardMessages",
+            )
+        # TDLib returns a null slot for each source it couldn't forward.
+        # Preserve its index so even mixed outcomes identify every source.
+        sources: dict[int, int] = {}
+        failures: list[dict[str, Any]] = []
+        for index, source_id in enumerate(message_ids):
+            copy = pending[index] if index < len(pending) else None
+            mid = copy.get("id") if isinstance(copy, dict) else None
+            if not isinstance(mid, int) or mid in sources:
+                failures.append(
+                    {
+                        "source_message_id": source_id,
+                        "error": {"code": 0, "message": "No forwarded copy was returned."},
+                    }
+                )
+            else:
+                sources[mid] = source_id
+        confirmed, delivery_failures = wait_for_forwards(
+            list(sources), to_chat_id, timeout=timeout, watch=watch
+        )
+        for failure in delivery_failures:
+            failure["source_message_id"] = sources[failure["old_message_id"]]
+            failures.append(failure)
+    ordered = [confirmed[mid] for mid in sources if mid in confirmed]
+    outcome: dict[str, Any] = {"@type": "messages", "messages": ordered}
+    if failures:
+        outcome["failures"] = sorted(failures, key=lambda failure: failure["source_message_id"])
+    return outcome
 
 
 def pin(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     message_id: int,
     *,
     disable_notification: bool = False,
@@ -400,7 +505,7 @@ def link(client: TelegramClient, chat_ref: str, message_id: int) -> dict[str, An
 
 def react(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     message_id: int,
     emoji: str,
     *,

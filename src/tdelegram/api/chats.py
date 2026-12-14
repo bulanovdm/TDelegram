@@ -41,14 +41,21 @@ def iter_chat_ids(client: TelegramClient, scope: str, *, first: int = 1000) -> I
         limit *= 2
 
 
-def resolve(client: TelegramClient, chat_ref: str) -> dict[str, Any]:
+def resolve(client: TelegramClient, chat_ref: str | int) -> dict[str, Any]:
     """Resolve @handle, a bare handle, a numeric id, or `me` to a chat object.
 
     `me` is the usual way to name Saved Messages, which is simply the private
     chat with yourself. Without it the reference goes to searchPublicChat and
     comes back USERNAME_INVALID, which is a confusing answer to a reasonable
     request.
+
+    An int is already resolved -- the caller holds the id -- so it is taken
+    as-is with no lookup. That is what confirmation flows freeze a target
+    with: resolving a @username again after a preview could name a different
+    chat than the one that was previewed.
     """
+    if isinstance(chat_ref, int):
+        return {"@type": "chat", "id": chat_ref}
     value = chat_ref.strip()
     if value.startswith("@"):
         value = value[1:]
@@ -66,7 +73,7 @@ def resolve(client: TelegramClient, chat_ref: str) -> dict[str, Any]:
     return client.call("searchPublicChat", {"username": value})
 
 
-def resolve_id(client: TelegramClient, chat_ref: str) -> int:
+def resolve_id(client: TelegramClient, chat_ref: str | int) -> int:
     chat = resolve(client, chat_ref)
     cid = chat.get("id")
     if not isinstance(cid, int):
@@ -106,20 +113,17 @@ def iter_list(
     maximum: int | None = None,
     unread_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
+    if maximum is not None and maximum <= 0:
+        raise ValueError(f"maximum must be positive, got {maximum!r}.")
     scopes = ("main", "archive") if scope == "all" else (scope,)
     seen: set[int] = set()
     yielded = 0
-    request_limit = 1000 if maximum is None else max(1, min(int(maximum), 1000))
     for current in scopes:
-        # Filtering to unread chats means reading past all the ones that are
-        # not, however far down the list the unread ones sit.
-        listed: Iterator[int] | list[int] = (
-            iter_chat_ids(client, current)
-            if unread_only
-            else client.call(
-                "getChats", {"chat_list": chat_list_object(current), "limit": request_limit}
-            ).get("chat_ids", [])
-        )
+        # getChats returns a prefix of at most 1000, so both paths walk it
+        # with a doubling prefix (iter_chat_ids) -- a single 1000-call here
+        # silently truncated accounts with more chats than that.
+        first = 1000 if maximum is None else min(1000, maximum)
+        listed = iter_chat_ids(client, current, first=first)
         for chat_id in listed:
             if not isinstance(chat_id, int) or chat_id in seen:
                 continue
@@ -177,7 +181,7 @@ def join_by_invite(
 
 def leave(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     *,
     allow_write: bool = False,
     allow_destructive: bool = False,
@@ -218,39 +222,82 @@ def set_pinned(
     )
 
 
-def mark_read(
-    client: TelegramClient, chat_ref: str, *, allow_write: bool = False
-) -> dict[str, Any]:
-    # viewMessages/openChat are classified read (local/read-receipt only).
+def plan_mark_read(
+    client: TelegramClient, chat_ref: str | int
+) -> tuple[int, dict[str, Any] | None]:
+    """The exact viewMessages request marking this chat read would send, or None.
+
+    Reads only -- no openChat, no viewMessages -- so a confirmation preview
+    can show the actual message ids being approved. A chat with no local
+    messages plans nothing (None): there is nothing to mark.
+    """
     chat_id = resolve_id(client, chat_ref)
-    client.call("openChat", {"chat_id": chat_id}, allow_write=allow_write)
     history = client.call(
         "getChatHistory",
         {"chat_id": chat_id, "from_message_id": 0, "offset": 0, "limit": 1, "only_local": True},
-        allow_write=allow_write,
     )
     messages = history.get("messages", [])
     if messages and isinstance(messages[0].get("id"), int):
+        return chat_id, {
+            "@type": "viewMessages",
+            "chat_id": chat_id,
+            "message_ids": [messages[0]["id"]],
+            "force_read": True,
+        }
+    return chat_id, None
+
+
+def mark_read(
+    client: TelegramClient, chat_ref: str | int, *, allow_write: bool = False
+) -> dict[str, Any]:
+    chat_id, plan = plan_mark_read(client, chat_ref)
+    ids = list(plan["message_ids"]) if plan else []
+    return mark_read_ids(client, chat_id, ids, allow_write=allow_write)
+
+
+def mark_read_ids(
+    client: TelegramClient, chat_id: int, message_ids: list[int], *, allow_write: bool = False
+) -> dict[str, Any]:
+    """Apply the same read boundary that was shown in the preview."""
+    if message_ids:
+        if allow_write:
+            client.call("openChat", {"chat_id": chat_id})
         client.call(
             "viewMessages",
-            {"chat_id": chat_id, "message_ids": [messages[0]["id"]], "force_read": True},
+            {"chat_id": chat_id, "message_ids": message_ids, "force_read": True},
             allow_write=allow_write,
         )
-    return {"@type": "ok", "chat_id": chat_id}
+    return {
+        "@type": "ok",
+        "chat_id": chat_id,
+        "marked": bool(message_ids),
+        "message_ids": message_ids,
+    }
 
 
 def set_notification_mute(
-    client: TelegramClient, chat_ref: str, *, muted: bool = True, allow_write: bool = False
+    client: TelegramClient, chat_ref: str | int, *, muted: bool = True, allow_write: bool = False
 ) -> dict[str, Any]:
-    mute_for = 365 * 86400 if muted else 0
+    # Start from the chat's existing settings and change only the mute
+    # fields: sending a bare {mute_for} reset every omitted use_default_*
+    # flag to false in TDLib, silently disabling the chat's sound, preview
+    # and story settings along with its notifications.
+    chat = (
+        client.call("getChat", {"chat_id": chat_ref})
+        if isinstance(chat_ref, int)
+        else resolve(client, chat_ref)
+    )
+    settings: dict[str, Any] = dict(chat.get("notification_settings") or {})
+    settings["@type"] = "chatNotificationSettings"
+    settings["use_default_mute_for"] = False
+    settings["mute_for"] = 365 * 86400 if muted else 0
+    raw_id = chat.get("id")
+    chat_id = int(raw_id) if isinstance(raw_id, int) else resolve_id(client, chat_ref)
     return client.call(
         "setChatNotificationSettings",
         {
-            "chat_id": resolve_id(client, chat_ref),
-            "notification_settings": {
-                "@type": "chatNotificationSettings",
-                "mute_for": mute_for,
-            },
+            "chat_id": chat_id,
+            "notification_settings": settings,
         },
         allow_write=allow_write,
     )
@@ -276,6 +323,10 @@ def members(
     for a supergroup that does not exist. A basic group lists its members in
     its full info instead.
     """
+    if not 1 <= limit <= 200:
+        raise ValueError(f"limit must be between 1 and 200, got {limit!r}.")
+    if offset < 0:
+        raise ValueError(f"offset must be non-negative, got {offset!r}.")
     chat = resolve(client, chat_ref)
     chat_type = chat.get("type") or {}
     kind = chat_type.get("@type")

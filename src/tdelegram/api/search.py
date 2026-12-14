@@ -20,14 +20,18 @@ def search_messages(
     chat_ref: str | None = None,
     limit: int = 20,
     from_message_id: int = 0,
+    chat_list: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One page of results, in one chat or across all of them.
 
     The two searches page differently: in a chat by message id, globally by an
     opaque `next_offset` string. Global search used to send `offset: 0` and a
     `from_message_id` it does not have, and TDLib refuses a number where the
-    schema says string, so it never returned anything.
+    schema says string, so it never returned anything. `chat_list` scopes a
+    global search to one list (main/archive); omitted searches all of them.
     """
+    if not 1 <= limit <= 100:
+        raise ValueError(f"limit must be between 1 and 100, got {limit!r}.")
     if chat_ref is not None:
         return client.call(
             "searchChatMessages",
@@ -38,7 +42,10 @@ def search_messages(
                 "limit": limit,
             },
         )
-    return client.call("searchMessages", {"query": query, "offset": "", "limit": limit})
+    params: dict[str, Any] = {"query": query, "offset": "", "limit": limit}
+    if chat_list is not None:
+        params["chat_list"] = chat_list
+    return client.call("searchMessages", params)
 
 
 def search_public_chats(client: TelegramClient, query: str) -> dict[str, Any]:
@@ -54,6 +61,8 @@ def iter_global_search(
     until: str | int | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Normalized results from every chat, newest first, within an optional window."""
+    if maximum is not None and maximum <= 0:
+        raise ValueError(f"maximum must be positive, got {maximum!r}.")
     params: dict[str, Any] = {"query": query, "limit": 100}
     since_ts = since if isinstance(since, int) else parse_date(since)
     # A date alone means through the end of that day, not its first second.
@@ -69,12 +78,17 @@ def iter_global_search(
     while True:
         result = client.call("searchMessages", {**params, "offset": offset})
         messages: list[dict[str, Any]] = result.get("messages", [])
-        # Message ids are only unique per chat, so dedup on the pair.
-        fresh = [m for m in messages if (m.get("chat_id"), m.get("id")) not in seen]
+        # Message ids are only unique per chat, so dedup on the pair -- added
+        # as the fresh list is built, or duplicates within one page pass.
+        fresh = []
+        for m in messages:
+            key = (m.get("chat_id"), m.get("id"))
+            if key not in seen:
+                seen.add(key)
+                fresh.append(m)
         if not fresh:
             return
         for message in fresh:
-            seen.add((message.get("chat_id"), message.get("id")))
             yield names.label(normalize.message_record(message))
             yielded += 1
             if maximum is not None and yielded >= maximum:

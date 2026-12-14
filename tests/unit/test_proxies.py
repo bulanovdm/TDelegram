@@ -81,6 +81,25 @@ def test_what_is_not_a_usable_proxy_is_refused(link: str) -> None:
         parse_proxy_link(link)
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        f"tg://proxy?server=h&port=http&secret={MTPROTO_SECRET}",
+        "socks5://user:hunter2-pass@h:notaport",
+        "socks5://user:hunter2-pass@h:99999",
+        f"tg://proxy?server=h&port=70000&secret={MTPROTO_SECRET}",
+    ],
+)
+def test_proxy_errors_never_echo_the_secret(link: str) -> None:
+    """A parse error goes to a terminal and a log; the link carries credentials."""
+    with pytest.raises(ValueError) as caught:
+        parse_proxy_link(link)
+    shown = str(caught.value)
+    assert MTPROTO_SECRET not in shown
+    assert "hunter2-pass" not in shown
+    assert "secret=" not in shown and "pass@" not in shown
+
+
 def test_every_parsed_proxy_is_one_tdlib_accepts() -> None:
     for link in (
         f"tg://proxy?server=h&port=443&secret={MTPROTO_SECRET}",

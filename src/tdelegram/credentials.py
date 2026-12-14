@@ -138,6 +138,12 @@ SERVICE = "tdelegram"
 
 def file_secret_path(base_dir: Path, account: str) -> Path:
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in account)
+    if safe != account:
+        # Sanitization is lossy ("a/b" and "a_b" collide); a short digest of
+        # the original name keeps distinct accounts in distinct files.
+        import hashlib
+
+        safe = f"{safe}-{hashlib.sha256(account.encode('utf-8')).hexdigest()[:8]}"
     return base_dir / "secrets" / f"{safe}.secret"
 
 
@@ -151,13 +157,26 @@ def file_get(base_dir: Path, account: str) -> str | None:
 
 
 def file_set(base_dir: Path, account: str, value: str) -> None:
+    """Write a secret fallback file owner-only from the moment it is created.
+
+    The directory is made (and tightened) to 0700 and the file opened with
+    0600 via os.open, tightened again with fchmod before any bytes land --
+    including when the file already existed with looser permissions. A
+    failure to enforce that raises rather than leaving a readable secret
+    behind and reporting success.
+    """
     path = file_secret_path(base_dir, account)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(value, encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        os.chmod(path, 0o600)
+        os.chmod(path.parent, 0o700)
     except OSError:
         pass
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, value.encode("utf-8"))
+    finally:
+        os.close(fd)
 
 
 PromptFn = Callable[[str, bool], str]
@@ -184,6 +203,10 @@ def resolve_secret(
     prompt_fn: PromptFn | None = None,
     save: bool = True,
     ephemeral: bool = False,
+    legacy_account: str | None = None,
+    legacy_base_dir: Path | None = None,
+    allow_legacy: bool = False,
+    legacy_hit: Callable[[str], None] | None = None,
 ) -> str:
     """Resolve one secret through the full precedence chain.
 
@@ -191,6 +214,13 @@ def resolve_secret(
     read from or written to persistent storage. Storing one is worse than
     useless -- the saved value is reused on the next login, the user is never
     prompted, and the handshake retries an expired code until it times out.
+
+    `legacy_account` names the pre-namespacing storage key for this secret.
+    It is consulted only when `allow_legacy` (for the database key: only
+    when the profile's database already exists) and only after the
+    namespaced entry misses; `legacy_hit` is told the value so the caller
+    can migrate it under the namespaced account once it has proved good.
+    Explicit and environment values always win and never count as legacy.
     """
     if explicit is not None and (explicit != "" or allow_empty):
         return explicit
@@ -205,6 +235,19 @@ def resolve_secret(
             file_value = file_get(base_dir, account)
             if file_value is not None and (file_value != "" or allow_empty):
                 return file_value
+        if allow_legacy and legacy_account:
+            legacy_stored = os_store_get(SERVICE, legacy_account)
+            if legacy_stored is not None and (legacy_stored != "" or allow_empty):
+                if legacy_hit is not None:
+                    legacy_hit(legacy_stored)
+                return legacy_stored
+            legacy_dir = legacy_base_dir if legacy_base_dir is not None else base_dir
+            if legacy_dir is not None:
+                legacy_file = file_get(legacy_dir, legacy_account)
+                if legacy_file is not None and (legacy_file != "" or allow_empty):
+                    if legacy_hit is not None:
+                        legacy_hit(legacy_file)
+                    return legacy_file
     if allow_empty and not sys.stdin.isatty():
         # Nothing can be asked for without a terminal, and blank is an allowed
         # answer for this secret, so blank is the answer. Prompting here can

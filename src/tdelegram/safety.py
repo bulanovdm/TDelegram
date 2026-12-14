@@ -19,31 +19,167 @@ def _registry() -> dict[str, dict[str, str]]:
         return {}
 
 
-def verdict(method: str) -> str:
-    """Return read|write|destructive for a TDLib function. Fail closed."""
+VALID_VERDICTS = frozenset({"read", "write", "destructive"})
+
+# Methods through which a request can itself spend Telegram Stars, as opposed
+# to merely naming a price someone else will later pay (the set*PaidMessage
+# methods are deliberately absent: setting a price charges nobody yet).
+_PAID_STAR_METHODS = frozenset(
+    {
+        "addOffer",
+        "forwardMessages",
+        "resendMessages",
+        "sendGroupCallMessage",
+        "sendInlineQueryResultMessage",
+        "sendMessage",
+        "sendMessageAlbum",
+    }
+)
+_REFUND_METHODS = frozenset(
+    {
+        "allowUnpaidMessagesFromUser",
+        "toggleDirectMessagesChatTopicCanSendUnpaidMessages",
+    }
+)
+
+
+def _nonzero(value: Any) -> bool:
+    """TDLib accepts numeric strings and integer flags. Only known zeros are free."""
+    if isinstance(value, str):
+        return value != "0"
+    return value is not None and value != 0
+
+
+def _spend_trigger(method: str, params: dict[str, Any] | None) -> str | None:
+    """Why this particular request spends, or None when it does not.
+
+    Bounded recursive scan: `paid_message_star_count` buried in a send's
+    options, a nested paid-media content object, `allow_paid_broadcast`, or a
+    refund flag all spend even though the method itself is an ordinary write.
+    Zero amounts and absent flags spend nothing and keep the base verdict, so
+    an ordinary unpaid message still needs only write approval.
+    """
+    if not params or (method not in _PAID_STAR_METHODS and method not in _REFUND_METHODS):
+        return None
+
+    def walk(value: Any, depth: int) -> str | None:
+        if depth > 6:
+            return None
+        if isinstance(value, dict):
+            if value.get("@type") == "inputMessagePaidMedia":
+                stars = value.get("star_count")
+                if _nonzero(stars):
+                    return "inputMessagePaidMedia.star_count is nonzero"
+            for key, item in value.items():
+                if key == "paid_message_star_count" and _nonzero(item):
+                    return "paid_message_star_count is nonzero"
+                if key == "allow_paid_broadcast" and _nonzero(item):
+                    return "allow_paid_broadcast is true"
+                if key == "refund_payments" and _nonzero(item) and method in _REFUND_METHODS:
+                    return "refund_payments is true"
+                found = walk(item, depth + 1)
+                if found is not None:
+                    return found
+            return None
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                found = walk(item, depth + 1)
+                if found is not None:
+                    return found
+        return None
+
+    return walk(params, 0)
+
+
+def verdict(method: str, params: dict[str, Any] | None = None) -> str:
+    """Return read|write|destructive for a TDLib function. Fail closed.
+
+    The verdict is for the exact request being sent: a write whose parameters
+    spend Telegram Stars (`paid_message_star_count > 0`, `allow_paid_broadcast`,
+    a paid refund) is effective-destructive even though the method alone would
+    be a write. Every caller that computes a verdict -- the client gate, the
+    CLI raw call, MCP launch policy, `describe` -- must pass the request here
+    so authorization, previews and policy can never disagree.
+    """
     reg = _registry()
     entry = reg.get(method)
     if entry is None:
         raise RuntimeError(f"Unknown TDLib method {method!r}: no registry verdict (fail closed).")
-    return str(entry["verdict"])
+    base = str(entry["verdict"])
+    if base not in VALID_VERDICTS:
+        raise RuntimeError(f"Registry verdict for {method!r} is invalid: {base!r} (fail closed).")
+    if base != "destructive" and _spend_trigger(method, params) is not None:
+        return "destructive"
+    return base
 
 
-def reason(method: str) -> str:
+def reason(method: str, params: dict[str, Any] | None = None) -> str:
+    trigger = _spend_trigger(method, params)
+    if trigger is not None and verdict(method) != "destructive":
+        return f"this request spends Telegram Stars: {trigger}"
     reg = _registry()
     entry = reg.get(method, {})
     return str(entry.get("reason", ""))
 
 
-def needs_confirmation(method: str) -> bool:
-    return verdict(method) in ("write", "destructive")
+def needs_confirmation(method: str, params: dict[str, Any] | None = None) -> bool:
+    return verdict(method, params) in ("write", "destructive")
 
 
-def is_destructive(method: str) -> bool:
-    return verdict(method) == "destructive"
+def is_destructive(method: str, params: dict[str, Any] | None = None) -> bool:
+    return verdict(method, params) == "destructive"
 
 
 def preview_request(method: str, params: dict[str, object]) -> dict[str, object]:
-    return {"@type": method, "verdict": verdict(method), "reason": reason(method), "params": params}
+    return {
+        "@type": method,
+        "verdict": verdict(method, params),
+        "reason": reason(method, params),
+        "params": redact_preview(params),
+    }
+
+
+_SECRET_KEY_MARKERS = ("password", "secret", "api_hash", "database_encryption_key", "token")
+_SECRET_KEYS = frozenset({"code", "recovery_code", "new_hint"})
+
+
+def _scrub_text(value: str) -> str:
+    import re
+
+    # URL userinfo and secret-bearing query parameters never belong in a preview.
+    value = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+(?::[^/\s:@]*)?@", r"\1***@", value)
+    value = re.sub(
+        r"([?&](?:secret|pass|password|token|api_hash|key)=)[^&\s'\"]+",
+        r"\1***",
+        value,
+        flags=re.IGNORECASE,
+    )
+    return value
+
+
+def redact_preview(value: Any) -> Any:
+    """A deep copy of a would-be request with credentials removed.
+
+    Confirmation previews are printed to a terminal and handed to an MCP
+    agent, so they must never carry proxy passwords, API hashes, database
+    keys, account passwords or one-time codes -- at any nesting level.
+    Non-secret parts (server, port, chat, ids) stay, so the preview still
+    shows what will happen.
+    """
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            lowered = str(key).casefold()
+            if lowered in _SECRET_KEYS or any(m in lowered for m in _SECRET_KEY_MARKERS):
+                out[key] = "***"
+            else:
+                out[key] = redact_preview(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_preview(item) for item in value]
+    if isinstance(value, str):
+        return _scrub_text(value)
+    return value
 
 
 def confirmation_body(exc: ConfirmationRequired) -> dict[str, Any]:
@@ -60,8 +196,8 @@ def confirmation_body(exc: ConfirmationRequired) -> dict[str, Any]:
     body: dict[str, Any] = {
         "method": exc.method,
         "verdict": exc.verdict,
-        "reason": reason(exc.method),
-        "preview": exc.preview,
+        "reason": reason(exc.method, exc.preview),
+        "preview": redact_preview(exc.preview),
     }
     try:
         problems = schema.validate(exc.preview)

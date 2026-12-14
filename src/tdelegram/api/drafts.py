@@ -9,7 +9,7 @@ from tdelegram.client import TelegramClient
 
 
 def set_draft(
-    client: TelegramClient, chat_ref: str, text: str, *, allow_write: bool = False
+    client: TelegramClient, chat_ref: str | int, text: str, *, allow_write: bool = False
 ) -> dict[str, Any]:
     """Leave `text` in the chat's input box, for the user to review and send.
 

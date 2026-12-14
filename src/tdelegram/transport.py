@@ -36,8 +36,15 @@ class TdJsonTransport:
 
     def receive_domain(self) -> str:
         # td_receive is global to the library, not to this object, so every
-        # instance over the same library must share one reader thread.
-        return f"tdjson:{self._library_path}"
+        # instance over the same library must share one reader thread. The
+        # identity is the loaded library itself, not the spelling of its
+        # path. Use the same handle for a soname and an absolute path.
+        from pathlib import Path
+
+        handle = getattr(getattr(self._lib, "_lib", None), "_handle", None)
+        if handle:
+            return f"tdjson:handle:{int(handle)}"
+        return f"tdjson:{Path(self._library_path).expanduser().resolve()}"
 
     def create_client_id(self) -> int:
         return self._lib.create_client_id()

@@ -35,12 +35,25 @@ refuses (`error.code` 403).
 
 - `auth_status` first when you are unsure the account is logged in. If it is not, the
   user has to run `tdelegram auth login` at a terminal; you cannot do it for them.
+  If the session dies mid-run (a 401 from any tool, or a `logOut`), the cached
+  client is dropped and the lock released, so the next call reopens — and
+  `auth_status` reports the truth instead of a stale authorized.
 - `get_unread` and `get_chat_history` send **no read receipts**. `mark_chat_read` does,
-  so it is behind `--allow-write` and previews first. A raw `viewMessages` is treated
-  the same way, as are `openMessageContent` and `openStory`: other people can see them.
+  so it is behind `--allow-write` and previews first — with the actual message ids it
+  would mark, sending neither `openChat` nor `viewMessages` to plan it. Its result
+  says `marked` and `message_ids` (both empty/false when the chat had nothing local
+  to mark). A raw `viewMessages` is a write in the shared registry, as are
+  `openMessageContent` and `openStory`: other people can see them, so every surface
+  gates them the same way.
 - Lists come back as `{"items": [...], "count": n, "truncated": bool}`. `truncated: true`
   means there was more than `limit`; narrow with `since`, `contains` or a `chat` rather
-  than asking for everything. Limits are capped at 200.
+  than asking for everything. Limits are capped at 200. `get_unread` additionally
+  splits that into `truncated_chats` (more unread chats past the cap) and
+  `truncated_messages` (a shown chat had more unread than shown), so an exactly-full
+  result is no longer reported as untruncated.
+- `forward_messages` does not wait for delivery (the server's client stays open):
+  it returns the pending copies TDLib answered with. `send_message` likewise
+  returns on the pending answer. Neither is a delivery confirmation.
 - `wait_for_messages` waits for messages that arrive *after* it starts and returns as
   soon as `count` match or `timeout_seconds` (at most 300) pass. Anything that arrived
   earlier is `get_unread` or `get_chat_history`. Only one wait runs at a time.
@@ -49,7 +62,12 @@ refuses (`error.code` 403).
 - `tdelegram_describe` shows a method's parameters and its verdict;
   `tdelegram_call` takes the raw TDLib request. It checks the request against the
   schema first, because TDLib would otherwise drop an unknown field and run the call
-  without it.
+  without it. The verdict it enforces is the request's own: a raw send carrying
+  `paid_message_star_count > 0` is destructive — refused outright (403) on a
+  `--allow-write`-only server, preview-then-`confirm_method` on a destructive one —
+  while the same send unpaid is a write. `delete_messages`/`leave_chat` targets are
+  frozen at preview time: the confirmed call acts on the exact chat previewed even
+  if its `@username` has changed hands since.
 
 ## Results to expect
 

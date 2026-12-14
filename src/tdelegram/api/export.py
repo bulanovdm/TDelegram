@@ -55,14 +55,19 @@ def export_chat(
     maximum: int | None = None,
 ) -> dict[str, Any]:
     """Bring the export in `out_dir` up to date. Returns a summary of the run."""
+    if maximum is not None and maximum <= 0:
+        raise ValueError(f"maximum must be positive, got {maximum!r}.")
     out = Path(out_dir).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     chat = resolve(client, chat_ref)
     chat_id = int(chat["id"])
     state = _load_state(out, chat_id)
     since_ts = since if isinstance(since, int) else parse_date(since)
-    if state["complete"] and _widens(state.get("since"), since_ts):
-        state["complete"] = False  # a longer window than any run so far has covered
+    if state.get("older_complete") and _widens(state.get("since"), since_ts):
+        # A longer window than any run so far has covered: the bottom of the
+        # covered stretch is no longer the bottom of the wanted one.
+        state["older_complete"] = False
+        state["complete"] = False
     if state["newest_id"] is None:
         # Nothing saved yet: an empty chat, or all of it older than --since.
         # With no newest message to catch up from, only a fresh walk from the
@@ -76,11 +81,30 @@ def export_chat(
     run = _Run(client, chat_id, state, writer, out, maximum)
     try:
         if state["newest_id"] is not None:
+            resuming = bool(state.get("upper"))
             run.newer()
-        if not state["complete"] and not run.exhausted:
+            if resuming and not state.get("upper") and not run.exhausted:
+                # The resumed walk began below its old high-water mark.
+                # Include arrivals since the interrupted run before claiming
+                # that the export is up to date.
+                run.newer()
+        # The two directions complete independently: the bottom of the
+        # covered stretch stays covered while a newer gap is still open,
+        # and a fresh walk (no newest anchor) always runs.
+        if not run.exhausted and (
+            state["newest_id"] is None or not state.get("older_complete")
+        ):
             run.older(since_ts)
     finally:
         writer.close()
+        # Overall completeness is the conjunction, recomputed at every save
+        # point that matters: bottom reached, no saved gap still open, and
+        # an anchor message saved to resume from.
+        state["complete"] = bool(
+            state.get("older_complete")
+            and not state.get("upper")
+            and state["newest_id"] is not None
+        )
         _save_state(out, state)
     return {
         "chat_id": chat_id,
@@ -111,6 +135,7 @@ def _load_state(out: Path, chat_id: int) -> dict[str, Any]:
             "newest_id": None,
             "oldest_id": None,
             "complete": False,
+            "older_complete": False,
             "since": None,
             "exported": 0,
         }
@@ -120,6 +145,14 @@ def _load_state(out: Path, chat_id: int) -> dict[str, Any]:
             f"{out} holds an export of chat {state.get('chat_id')}, not {chat_id}; "
             "give this chat its own --out."
         )
+    # Compatibility with checkpoints written before the two directions were
+    # tracked separately: the old `complete` was this run's older-direction
+    # verdict, and a saved `upper` gap means newer was unfinished however
+    # complete the summary claimed to be.
+    if "older_complete" not in state:
+        state["older_complete"] = bool(state.get("complete"))
+    if state.get("upper"):
+        state["complete"] = False
     return state
 
 
@@ -149,9 +182,31 @@ class _Run:
         self.written = 0
         self.exhausted = False
 
-    def _walk(self, start: int) -> Iterator[dict[str, Any]]:
-        """Messages from `start` (0: the newest) back towards the beginning."""
-        return paginate(history_pages(self._client, self._chat_id), start=start)
+    def _walk(self, start: int) -> tuple[Iterator[dict[str, Any]], dict[str, Any]]:
+        """Messages from `start` (0: the newest) back towards the beginning.
+
+        The flag says how the walk ended: True only when a fetch came back
+        empty -- the beginning of the history, proven. A walk can also end
+        on a page with nothing fresh or a cursor that stops advancing;
+        treating those stalls as the beginning (as this used to) persisted
+        complete=true for a stretch nobody had reached, and a since=None
+        checkpoint then made the false bottom permanent.
+        """
+        ended: dict[str, Any] = {"clean": False, "last_ids": [], "last_cursor": None}
+        fetch = history_pages(self._client, self._chat_id)
+
+        def _fetch(cursor: int) -> tuple[list[dict[str, Any]], int | None]:
+            items, nxt = fetch(cursor)
+            # Remember the last page: how the walk ends is decided from it
+            # (see `older`), because paginate stops the same way for a
+            # genuine end and for a stalled, repeating page.
+            ended["last_ids"] = [int(m.get("id") or 0) for m in items]
+            ended["last_cursor"] = cursor
+            if not items:
+                ended["clean"] = True
+            return items, nxt
+
+        return paginate(_fetch, start=start), ended
 
     def _counted(self) -> bool:
         """Count a message just written; False once this run's budget is spent.
@@ -184,10 +239,14 @@ class _Run:
         state = self._state
         saved = int(state["newest_id"])
         upper: dict[str, int] = dict(state.get("upper") or {})
-        for message in self._walk(upper.get("low", 0)):
+        if upper:
+            state["complete"] = False  # a saved gap is open, whatever older said
+        walk, ended = self._walk(upper.get("low", 0))
+        for message in walk:
             mid = int(message.get("id") or 0)
             if mid <= saved:
                 break
+            state["complete"] = False  # newer messages exist above the anchor
             if upper and mid >= upper["low"]:
                 continue  # written by the interrupted run
             self._writer.write(message)
@@ -196,19 +255,30 @@ class _Run:
             state["upper"] = upper
             if not self._counted():
                 return
+        else:
+            # A repeated page is not proof that we reached the saved range.
+            # Keep its checkpoint so the next attempt can still fill the gap.
+            if not ended["clean"]:
+                return
+        # Reaching the saved anchor closed the gap: the newest stretch is
+        # current again, so an older-complete export is complete -- and the
+        # next run revisits the newest from the top as usual.
         state["newest_id"] = upper.get("high", saved)
         state.pop("upper", None)
+        if state.get("older_complete"):
+            state["complete"] = True
 
     def older(self, since_ts: int | None) -> None:
         """Everything below the oldest message saved, back to `since` or the start."""
         state = self._state
-        for message in self._walk(state["oldest_id"] or 0):
+        walk, ended = self._walk(state["oldest_id"] or 0)
+        for message in walk:
             mid = int(message.get("id") or 0)
             if state["oldest_id"] is not None and mid >= state["oldest_id"]:
                 continue
             date = message.get("date")
             if since_ts is not None and isinstance(date, int) and date < since_ts:
-                state.update(complete=True, since=since_ts)
+                state.update(complete=True, older_complete=True, since=since_ts)
                 return
             self._writer.write(message)
             if state["newest_id"] is None:
@@ -216,7 +286,25 @@ class _Run:
             state["oldest_id"] = mid
             if not self._counted():
                 return
-        state.update(complete=True, since=None)
+        # paginate also stops on a page with nothing fresh -- which is how a
+        # walk normally ends: the final fetch starts from the oldest message
+        # (cursors are inclusive) and returns only that message, already
+        # yielded. That single-boundary-message page is a genuine end. A
+        # stalled walk instead repeats a whole page of already-seen items.
+        clean = ended["clean"] or (
+            ended["last_ids"] == [int(state["oldest_id"] or 0)]
+            and ended["last_cursor"] == int(state["oldest_id"] or 0)
+            and state["oldest_id"] is not None
+        )
+        if clean:
+            state.update(older_complete=True, since=None)
+            if state["newest_id"] is not None and not state.get("upper"):
+                state["complete"] = True
+        else:
+            # The walk stalled (a repeated page, a cursor that stopped
+            # advancing) before proving it reached the beginning.
+            state["older_complete"] = False
+            state["complete"] = False
 
 
 class _Writer:

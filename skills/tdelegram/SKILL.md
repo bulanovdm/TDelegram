@@ -71,11 +71,15 @@ Every TDLib method carries a recorded verdict in `methods.json`:
 | Verdict | What it takes | Examples |
 |---|---|---|
 | `read` | nothing | `getChatHistory`, `getMe`, `searchChatMessages` |
-| `write` | `--yes` | `sendMessage`, `editMessageText`, `setChatTitle` |
+| `write` | `--yes` | `sendMessage`, `editMessageText`, `setChatTitle`, `viewMessages` |
 | `destructive` | `--yes` **and** typing the method name on a TTY | `deleteMessages`, `banChatMember`, `leaveChat`, `transferChatOwnership`, `sendPaymentForm` |
 
-Run a mutating command without `--yes` and it prints a preview to stderr and
-exits **2**. Nothing reaches Telegram.
+The verdict is per *request*, not just per method: a send that spends Telegram
+Stars (`paid_message_star_count > 0`, `allow_paid_broadcast`, a refund) is
+destructive however ordinary the method looks, and reads other people can see
+— read receipts (`viewMessages`), story views, ad impressions — are writes.
+An unpaid send stays a plain write. Run a mutating command without `--yes` and
+it prints a preview to stderr and exits **2**. Nothing reaches Telegram.
 
 ```bash
 tdelegram msg send --chat me --text "hi"        # previews, exits 2, sends nothing
@@ -144,9 +148,11 @@ Exit codes carry meaning, so check them instead of grepping output:
 | 2 | previewed and refused — nothing happened, `--yes` was absent or the request was malformed |
 
 `--format` takes `jsonl` (default, one object per line), `json` (a single array,
-convenient for `jq` over a whole result), `table`, or `text` — one plain line
+convenient for `jq` over a whole result, streamed live rather than buffered),
+`table`, or `text` — one plain line
 per message in reading order (time, sender, chat, text, media in words), for a
-person or a screen reader. Never parse `table` or `text`. `--output FILE` appends there instead of stdout.
+person or a screen reader. Never parse `table` or `text`. `--output FILE` writes there instead of
+stdout — appending for `jsonl`/`text`/`table`, one fresh array for `json`.
 
 Global flags go **before** the subcommand — `tdelegram --output f.jsonl chat
 history --chat x`, not the other way round, which fails with "No such option".
@@ -280,10 +286,11 @@ Read the error envelope first; it names the method and the TDLib code. Common
 cases and what they actually mean — rate limits, session locks, unauthorized
 sessions, missing libtdjson — are in `references/troubleshooting.md`.
 
-One worth knowing up front: on `FloodWait`, reads retry automatically with
-backoff, but **writes always raise**. That is deliberate. Re-sending a write
-after a flood wait is how people double-post, so the decision is handed back to
-you — which means handing it back to the user.
+One worth knowing up front: on `FloodWait`, reads retry automatically,
+sleeping Telegram's own hinted delay in full (bounded by a cumulative wait
+budget, beyond which the error surfaces), but **writes always raise**. That is
+deliberate. Re-sending a write after a flood wait is how people double-post, so
+the decision is handed back to you — which means handing it back to the user.
 
 ## Reference files
 

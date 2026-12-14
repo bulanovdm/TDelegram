@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.3.0 — 2026-12-14
+
+The review fixes: the write gate now authorizes the exact request sent, confirmation
+cannot be retargeted at a different chat, spending is held to the destructive tier,
+and credentials are isolated per profile. Several behaviors below are stricter than
+0.2.x, which is why this is a minor bump.
+
+### Changed
+- The gate is request-aware, in one place. `TelegramClient.call` rejects a params
+  `@type` that disagrees with the named method (it used to overwrite it, passing a
+  destructive call off as a read), strips envelope keys, and judges the final request:
+  a send with `paid_message_star_count > 0`, `allow_paid_broadcast`, a nested
+  paid-media object or a refund flag is destructive however ordinary its method is;
+  an unpaid send stays a write. `send_request` is restricted to the auth handshake.
+- Visible reads are writes in the shared registry — `viewMessages`,
+  `openMessageContent`, `openStory`, `openSponsoredChat`, `viewSponsoredChat`,
+  `viewVideoMessageAdvertisement` — so CLI, library and MCP all require approval;
+  silent inbox/history/export/watch reads are unchanged. Irreversible spending
+  (gift consumption and upgrades, Premium with Stars, prepaid giveaways,
+  `refundStarPayment`, pending-paid-reaction adds and commits, gift purchase
+  offers, selling or crafting gifts and redeeming Premium gift codes) is
+  destructive. Numeric strings and integer flags get the same protection.
+- Confirmation targets are frozen before the gate: CLI `perform` and MCP's
+  `destructive` resolve chats once (MCP remembers the previewed chat across the
+  confirmation call), so a `@username` re-registered between preview and
+  confirmation cannot retarget the call. `admin promote`'s preview now includes
+  the follow-up title call.
+- Saved phone numbers, login emails and database keys are namespaced by canonical
+  profile directory (application credentials stay shared); a legacy shared
+  database key is read only for a profile whose database already exists and is
+  migrated after a successful authorization. Explicit environment values still win.
+- `--limit 0` and negative limits are rejected (CLI usage error, library
+  `ValueError`) instead of selecting one message.
+
+### Fixed
+- `msg delete --only-for-me` in a supergroup, channel or secret chat no longer
+  deletes for everyone: those chat types always revoke in TDLib, so the library
+  now refuses before dispatch, and checks the chat's and each message's
+  delete-only-for-self permission.
+- Authentication surfaces initialization failures (a rejected database key) at
+  once instead of as missing-credential advice or a timeout; recoverable input
+  errors retry immediately, bounded per state, so a rejected stored code is not
+  resubmitted forever.
+- One dispatch-loop identity per loaded libtdjson (path spelling no longer
+  matters), closed clients unregister, late-response tracking is bounded,
+  session locks release on every construction failure, secret files are created
+  owner-only, and credentials never appear in confirmation previews or proxy
+  errors.
+- `messages.forward()` waits for delivery by default (`wait=True, timeout=30`),
+  correlates each copy, treats permanent deletion as failure, and reports
+  partial failures by source message ID, including missing copies. The CLI
+  exits nonzero when a copy is not delivered.
+  Downloads return only on confirmed completion.
+- Flood control honours the server's hinted delay in full (including
+  `FLOOD_WAIT_27`-style messages), enforces the cumulative wait budget, and
+  never retries writes. Error 406 messages are suppressed, not displayed.
+- Resumable exports track the newer and older directions independently, so an
+  interrupted catch-up no longer reports `complete=true` over a saved gap, and
+  a stalled walk preserves the gap. A resumed export checks for newer arrivals
+  before reporting completion.
+- MCP: a 401 invalidates the cached client (so `auth_status` stops lying),
+  `wait_for_messages` subscribes before resolving its filters,
+  `get_unread` reports truncation at both the chat and message level, and
+  `mark_chat_read` previews the actual message ids (and says when there was
+  nothing to mark).
+- Pagination: forum topics use the server's offset triple, a zero search cursor
+  ends the walk, chat lists are no longer capped at 1000, in-page duplicates are
+  deduplicated, topic history uses `getForumTopicHistory`, and walk memory is
+  page-bounded. Entity rendering handles UTF-16 offsets, nesting and escaping;
+  parsing failures raise instead of sending markup as plain text.
+- Profile edits preserve omitted name parts, mute changes preserve existing
+  notification settings, administrator titles are validated before promotion
+  (and a failed title after a successful promotion is reported as partial),
+  reaction/poll/member/topic/secret/search endpoints validate limits, and
+  `--format json` streams one valid array to stdout or file.
+- Docker: manually built branch images are tagged `branch-<name>` so they cannot
+  collide with releases or `latest`, and the image smoke test loads libtdjson.
+
 ## 0.2.3 — 2026-10-27
 
 ### Fixed

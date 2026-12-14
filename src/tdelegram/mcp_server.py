@@ -24,6 +24,7 @@ This module has no `from __future__ import annotations`. The SDK builds each too
 input schema by inspecting its signature at runtime, and the tools are closures.
 """
 
+import hashlib
 import itertools
 import json
 import re
@@ -51,10 +52,10 @@ from tdelegram.cli.context import Ctx, make_client, open_profile
 from tdelegram.cli.output import error_envelope
 from tdelegram.client import TelegramClient
 from tdelegram.errors import (
+    AuthError,
     ConfirmationRequired,
     DestructiveConfirmationRequired,
     TelegramError,
-    WriteConfirmationRequired,
 )
 
 DEFAULT_LIMIT = 50
@@ -66,20 +67,10 @@ MAX_DOWNLOAD_SECONDS = 600.0
 MAX_RESULT_CHARS = 200_000
 HEAD_CHARS = 20_000
 
-# The registry classes these as reads, and for TDLib's own bookkeeping they are. But
-# another person can see the effect -- a read receipt, a story view, an ad
-# impression -- so a read-only server must not let an agent produce them.
-VISIBLE_READS = frozenset(
-    {
-        "viewMessages",
-        "openMessageContent",
-        "openStory",
-        "openSponsoredChat",
-        "viewSponsoredChat",
-        "viewVideoMessageAdvertisement",
-    }
-)
-
+# Methods another person can see the effect of (a read receipt, a story view,
+# an ad impression) are writes in the shared registry, so the one gate in
+# TelegramClient.call covers them on every surface -- library, CLI and MCP --
+# with no MCP-only list to drift from it.
 INSTRUCTIONS = """\
 Telegram, through the user's own account.
 
@@ -191,18 +182,79 @@ class ClientSession:
         self._lock = threading.Lock()
         self._client: TelegramClient | None = None
         self._release: Callable[[], None] | None = None
+        # Targets frozen at preview time, by tool-and-arguments key. MCP
+        # confirmation is a second tool call, so freezing within one call is
+        # not enough: the confirmed call must execute the exact chat the
+        # preview showed, not whatever a @username resolves to by then.
+        self._frozen_targets: dict[bytes, tuple[int, ...]] = {}
+
+    def targets(
+        self,
+        arguments: tuple[Any, ...],
+        resolve: Callable[[], tuple[int, ...]],
+        *,
+        execute: bool,
+        minimum: int = 1,
+    ) -> tuple[int, ...]:
+        """Keep only numeric targets, never message text, between tool calls."""
+        key = hashlib.sha256(json.dumps(arguments).encode()).digest()
+        with self._lock:
+            if key in self._frozen_targets:
+                if execute:
+                    return self._frozen_targets.pop(key)
+                return self._frozen_targets[key]
+        targets = resolve()
+        if execute or len(targets) < minimum:
+            return targets
+        with self._lock:
+            if len(self._frozen_targets) >= 1024:
+                raise RuntimeError("Too many pending previews. Confirm one or restart the server.")
+            return self._frozen_targets.setdefault(key, targets)
 
     def client(self) -> TelegramClient:
         with self._lock:
             if self._client is None:
                 self._client, self._release = self._opener(self.ctx)
+                self._guard(self._client)
             return self._client
 
-    def close(self) -> None:
+    def _guard(self, client: TelegramClient) -> None:
+        """Drop the cached client the moment the session stops being authorized.
+
+        A 401 from any call (revoked elsewhere, logged out from another
+        device) used to leave the dead client cached: every later tool
+        failed the same way and `auth_status` kept reporting authorized,
+        profile lock held. A successful logOut ends the session the same
+        way. Either way the next tool reopens -- and reports honestly.
+        """
+        original = getattr(client, "call", None)
+        if not callable(original):
+            return
+
+        def guarded(method: Any, params: Any = None, **kwargs: Any) -> Any:
+            try:
+                result = original(method, params, **kwargs)
+            except AuthError:
+                self.invalidate(client)
+                raise
+            if method == "logOut":
+                self.invalidate(client)
+            return result
+
+        client.call = guarded  # type: ignore[method-assign]
+
+    def invalidate(self, client: TelegramClient | None = None) -> None:
+        """Release the cached client; the next tool call reopens (or reports)."""
         with self._lock:
+            if client is not None and client is not self._client:
+                return
             release, self._client, self._release = self._release, None, None
+            self._frozen_targets.clear()
         if release is not None:
             release()
+
+    def close(self) -> None:
+        self.invalidate()
 
 
 def _result(payload: dict[str, Any], *, is_error: bool = False) -> CallToolResult:
@@ -237,12 +289,6 @@ def _preview(exc: ConfirmationRequired) -> dict[str, Any]:
         **body,
         "next": f"Nothing was done. If the user approves exactly this, {step}.",
     }
-    if exc.method in VISIBLE_READS:
-        payload["note"] = (
-            "The registry classes this as a read, but other people can see the effect "
-            "(a read receipt, a story view, an ad impression), so this server treats it "
-            "as a write."
-        )
     return payload
 
 
@@ -273,8 +319,10 @@ def destructive(
 
     `confirm` alone opens writes. A destructive call also needs this server to
     allow it and the method name typed back. As in the CLI's `perform`, the action
-    runs twice, so it must make its destructive call before any write: a write made
-    first would be made twice.
+    runs twice, so callers resolve their targets once, before this, and pass
+    numeric ids in -- a re-resolved @username could otherwise name a different
+    chat on the confirmed run than the one previewed. It must also make its
+    destructive call before any write: a write made first would be made twice.
     """
     try:
         return action(confirm, False)
@@ -477,18 +525,47 @@ def _register_reads(server: MCPServer, session: ClientSession) -> None:
         """Unread incoming messages, chat by chat. Marks nothing read, so senders see no receipt."""
         chat_count = max(1, min(chats, 25))
         each = max(1, min(per_chat, 25))
-        return respond(
-            lambda: _page(
+
+        def work() -> dict[str, Any]:
+            client = session.client()
+            records = list(
                 inbox_api.iter_unread(
-                    session.client(),
+                    client,
                     scope=scope,
                     chats=chat_count,
                     per_chat=each,
                     include_muted=include_muted,
-                ),
-                chat_count * each,
+                )
             )
-        )
+            # Truncation judged against what the caps actually hid, not
+            # against the record count: a result exactly at the cap was
+            # reported truncated=false even when chats had more unread than
+            # shown, or more unread chats existed past the cap.
+            shown: dict[Any, int] = {}
+            for record in records:
+                shown[record.get("chat_id")] = shown.get(record.get("chat_id"), 0) + 1
+            truncated_messages = any(
+                shown.get(record.get("chat_id"), 0) < int(record.get("chat_unread_count") or 0)
+                for record in records
+            )
+            truncated_chats = False
+            if len(shown) >= chat_count:
+                probe = inbox_api.unread_chats(
+                    client,
+                    scope=scope,
+                    include_muted=include_muted,
+                    maximum=chat_count + 1,
+                )
+                truncated_chats = sum(1 for _ in probe) > chat_count
+            return {
+                "items": records,
+                "count": len(records),
+                "truncated": truncated_chats or truncated_messages,
+                "truncated_chats": truncated_chats,
+                "truncated_messages": truncated_messages,
+            }
+
+        return respond(work)
 
     @server.tool(annotations=READ)
     def wait_for_messages(
@@ -518,23 +595,26 @@ def _register_reads(server: MCPServer, session: ClientSession) -> None:
                 raise RuntimeError("Another wait_for_messages call is still running; wait for it.")
             try:
                 client = session.client()
-                wanted = {chats_api.resolve_id(client, ref) for ref in chats or []} or None
-                # The queue holds everything that arrived since the server started.
-                while client.next_update(timeout=0) is not None:
-                    pass
                 seconds = max(1.0, min(timeout_seconds, MAX_WAIT_SECONDS))
                 target = max(1, min(count, MAX_LIMIT))
-                found = list(
-                    updates_api.watch_messages(
-                        client,
-                        chat_ids=wanted,
-                        terms=contains or [],
-                        pattern=match,
-                        sender_id=sender_id,
-                        timeout=seconds,
-                        count=target,
+                # Subscribed before the filters are resolved, so a message
+                # arriving during resolution or chat-opening is captured on
+                # this watch's own queue -- not drained away from the shared
+                # one, and not lost while its chat was still closed.
+                with updates_api.MessageWatch(client) as watch:
+                    wanted = {chats_api.resolve_id(client, ref) for ref in chats or []} or None
+                    found = list(
+                        updates_api.watch_messages(
+                            client,
+                            chat_ids=wanted,
+                            terms=contains or [],
+                            pattern=match,
+                            sender_id=sender_id,
+                            timeout=seconds,
+                            count=target,
+                            watch=watch,
+                        )
                     )
-                )
             finally:
                 waiting.release()
             return {"items": found, "count": len(found), "timed_out": len(found) < target}
@@ -622,7 +702,7 @@ def _register_raw(server: MCPServer, session: ClientSession, policy: Policy) -> 
             method = request.get("@type")
             if not isinstance(method, str) or not method:
                 raise ValueError("The request needs an @type naming a TDLib function.")
-            verdict = safety.verdict(method)
+            verdict = safety.verdict(method, request)
             problems = schema.validate(request) if validate else []
             if problems:
                 raise Refused(
@@ -633,7 +713,10 @@ def _register_raw(server: MCPServer, session: ClientSession, policy: Policy) -> 
                     method,
                     schema_problems=problems,
                 )
-            effective = "write" if method in VISIBLE_READS else verdict
+            # The one effective verdict: visible reads are writes in the
+            # shared registry, and a request that spends is destructive, so
+            # launch policy sees exactly what the gate will enforce.
+            effective = verdict
             if not policy.permits(effective):
                 flags = "--allow-write"
                 if effective == "destructive":
@@ -645,9 +728,6 @@ def _register_raw(server: MCPServer, session: ClientSession, policy: Policy) -> 
                     method,
                 )
             params = {key: value for key, value in request.items() if key != "@type"}
-            if effective != verdict and not confirm:
-                # The registry calls it a read, so the gate will not stop it.
-                raise WriteConfirmationRequired(method, request)
             client = session.client()
             return destructive(
                 policy,
@@ -660,6 +740,23 @@ def _register_raw(server: MCPServer, session: ClientSession, policy: Policy) -> 
 
 
 def _register_writes(server: MCPServer, session: ClientSession) -> None:
+    def write(
+        chat: str,
+        args: tuple[Any, ...],
+        confirm: bool,
+        action: Callable[[TelegramClient, int], dict[str, Any]],
+    ) -> CallToolResult:
+        def work() -> dict[str, Any]:
+            client = session.client()
+            (chat_id,) = session.targets(
+                ("write", chat, *args),
+                lambda: (chats_api.resolve_id(client, chat),),
+                execute=confirm,
+            )
+            return action(client, chat_id)
+
+        return respond(work)
+
     @server.tool(annotations=WRITE)
     def set_draft(chat: str, text: str, confirm: bool = False) -> CallToolResult:
         """Leave text in a chat's input box for the user to review and send themselves.
@@ -668,8 +765,13 @@ def _register_writes(server: MCPServer, session: ClientSession) -> None:
         you composed: prefer it to send_message. Replaces any draft already there.
         Previews until `confirm=true`.
         """
-        return respond(
-            lambda: drafts_api.set_draft(session.client(), chat, text, allow_write=confirm)
+        return write(
+            chat,
+            ("draft", text),
+            confirm,
+            lambda client, chat_id: drafts_api.set_draft(
+                client, chat_id, text, allow_write=confirm
+            ),
         )
 
     @server.tool(annotations=WRITE)
@@ -687,19 +789,21 @@ def _register_writes(server: MCPServer, session: ClientSession) -> None:
         Previews until `confirm=true`. `reply_to` is a message id to reply to;
         `topic_id` names a forum topic (without it a forum message lands in General).
         """
-        return respond(
-            lambda: messages_api.send(
-                session.client(),
-                chat,
+        return write(
+            chat,
+            ("send", text, parse_mode, reply_to, topic_id, silent),
+            confirm,
+            lambda client, chat_id: messages_api.send(
+                client,
+                chat_id,
                 text,
                 parse_mode=parse_mode,
                 reply_to=reply_to,
                 topic_id=topic_id,
                 silent=silent,
-                # The server's client stays open, so the send finishes without being waited on.
                 wait=False,
                 allow_write=confirm,
-            )
+            ),
         )
 
     @server.tool(annotations=WRITE)
@@ -711,15 +815,13 @@ def _register_writes(server: MCPServer, session: ClientSession) -> None:
         confirm: bool = False,
     ) -> CallToolResult:
         """Replace the text of one of the user's own messages. Previews until `confirm=true`."""
-        return respond(
-            lambda: messages_api.edit(
-                session.client(),
-                chat,
-                message_id,
-                text,
-                parse_mode=parse_mode,
-                allow_write=confirm,
-            )
+        return write(
+            chat,
+            ("edit", message_id, text, parse_mode),
+            confirm,
+            lambda client, chat_id: messages_api.edit(
+                client, chat_id, message_id, text, parse_mode=parse_mode, allow_write=confirm
+            ),
         )
 
     @server.tool(annotations=WRITE)
@@ -727,21 +829,35 @@ def _register_writes(server: MCPServer, session: ClientSession) -> None:
         from_chat: str, to_chat: str, message_ids: list[int], confirm: bool = False
     ) -> CallToolResult:
         """Forward messages to another chat. Previews until `confirm=true`."""
-        return respond(
-            lambda: messages_api.forward(
-                session.client(), from_chat, to_chat, message_ids, allow_write=confirm
+
+        def work() -> dict[str, Any]:
+            client = session.client()
+            source, destination = session.targets(
+                ("forward", from_chat, to_chat, message_ids),
+                lambda: (
+                    chats_api.resolve_id(client, from_chat),
+                    chats_api.resolve_id(client, to_chat),
+                ),
+                execute=confirm,
             )
-        )
+            return messages_api.forward(
+                client, source, destination, message_ids, allow_write=confirm, wait=False
+            )
+
+        return respond(work)
 
     @server.tool(annotations=WRITE)
     def add_reaction(
         chat: str, message_id: int, emoji: str, confirm: bool = False
     ) -> CallToolResult:
         """React to a message with an emoji. Previews until `confirm=true`."""
-        return respond(
-            lambda: messages_api.react(
-                session.client(), chat, message_id, emoji, allow_write=confirm
-            )
+        return write(
+            chat,
+            ("react", message_id, emoji),
+            confirm,
+            lambda client, chat_id: messages_api.react(
+                client, chat_id, message_id, emoji, allow_write=confirm
+            ),
         )
 
     @server.tool(annotations=WRITE)
@@ -749,14 +865,13 @@ def _register_writes(server: MCPServer, session: ClientSession) -> None:
         chat: str, message_id: int, silent: bool = False, confirm: bool = False
     ) -> CallToolResult:
         """Pin a message in a chat. Previews until `confirm=true`."""
-        return respond(
-            lambda: messages_api.pin(
-                session.client(),
-                chat,
-                message_id,
-                disable_notification=silent,
-                allow_write=confirm,
-            )
+        return write(
+            chat,
+            ("pin", message_id, silent),
+            confirm,
+            lambda client, chat_id: messages_api.pin(
+                client, chat_id, message_id, disable_notification=silent, allow_write=confirm
+            ),
         )
 
     @server.tool(annotations=WRITE)
@@ -768,15 +883,21 @@ def _register_writes(server: MCPServer, session: ClientSession) -> None:
 
         def work() -> dict[str, Any]:
             client = session.client()
-            if not confirm:
-                # The registry calls this a read, so the gate would not stop it.
-                preview = {
-                    "@type": "viewMessages",
-                    "chat_id": chats_api.resolve_id(client, chat),
-                    "force_read": True,
+
+            def resolve() -> tuple[int, ...]:
+                chat_id, plan = chats_api.plan_mark_read(client, chat)
+                return (chat_id, *plan["message_ids"]) if plan else (chat_id,)
+
+            # A chat without a local message has no receipt to approve.
+            chat_id, *ids = session.targets(("mark", chat), resolve, execute=confirm, minimum=2)
+            if not ids:
+                return {
+                    "chat_id": chat_id,
+                    "marked": False,
+                    "message_ids": [],
+                    "note": "No local messages to mark read in this chat.",
                 }
-                raise WriteConfirmationRequired("viewMessages", preview)
-            return chats_api.mark_read(client, chat, allow_write=True)
+            return chats_api.mark_read_ids(client, chat_id, ids, allow_write=confirm)
 
         return respond(work)
 
@@ -795,12 +916,19 @@ def _register_destructive(server: MCPServer, session: ClientSession, policy: Pol
         Previews until `confirm=true` and `confirm_method` names the method shown in the
         preview.
         """
-        return respond(
-            lambda: destructive(
+
+        def work() -> dict[str, Any]:
+            client = session.client()
+            (chat_id,) = session.targets(
+                ("delete_messages", chat, message_ids, revoke),
+                lambda: (chats_api.resolve_id(client, chat),),
+                execute=confirm and confirm_method == "deleteMessages",
+            )
+            return destructive(
                 policy,
                 lambda w, d: messages_api.delete(
-                    session.client(),
-                    chat,
+                    client,
+                    chat_id,
                     message_ids,
                     revoke=revoke,
                     allow_write=w,
@@ -809,7 +937,8 @@ def _register_destructive(server: MCPServer, session: ClientSession, policy: Pol
                 confirm=confirm,
                 confirm_method=confirm_method,
             )
-        )
+
+        return respond(work)
 
     @server.tool(annotations=DESTRUCTIVE)
     def leave_chat(
@@ -820,13 +949,19 @@ def _register_destructive(server: MCPServer, session: ClientSession, policy: Pol
         Previews until `confirm=true` and `confirm_method` names the method shown in the
         preview.
         """
-        return respond(
-            lambda: destructive(
+
+        def work() -> dict[str, Any]:
+            client = session.client()
+            (chat_id,) = session.targets(
+                ("leave_chat", chat),
+                lambda: (chats_api.resolve_id(client, chat),),
+                execute=confirm and confirm_method == "leaveChat",
+            )
+            return destructive(
                 policy,
-                lambda w, d: chats_api.leave(
-                    session.client(), chat, allow_write=w, allow_destructive=d
-                ),
+                lambda w, d: chats_api.leave(client, chat_id, allow_write=w, allow_destructive=d),
                 confirm=confirm,
                 confirm_method=confirm_method,
             )
-        )
+
+        return respond(work)

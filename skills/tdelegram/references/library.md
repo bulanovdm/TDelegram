@@ -24,10 +24,16 @@ from tdelegram.config import default_base_dir, discover_library
 from tdelegram.transport import TdJsonTransport
 
 profile = default_base_dir() / "profiles" / "default"
+(profile / "tdlib").mkdir(parents=True, exist_ok=True)
+(profile / "files").mkdir(parents=True, exist_ok=True)
 client = TelegramClient(TdJsonTransport(discover_library()))
 run_auth(
     client,
-    ConsoleCredentialProvider(base_dir=default_base_dir()),
+    ConsoleCredentialProvider(
+        base_dir=default_base_dir(),
+        profile_dir=profile,
+        database_directory=profile / "tdlib",
+    ),
     database_directory=str(profile / "tdlib"),
     files_directory=str(profile / "files"),
 )
@@ -53,12 +59,27 @@ from tdelegram.auth import NonInteractiveCredentialProvider, current_state
 
 state = current_state(
     client,
-    NonInteractiveCredentialProvider(base_dir=default_base_dir()),
+    NonInteractiveCredentialProvider(
+        base_dir=default_base_dir(),
+        profile_dir=profile,
+        database_directory=profile / "tdlib",
+    ),
     database_directory=str(profile / "tdlib"),
     files_directory=str(profile / "files"),
 )
 # {"@type": "authorizationStateReady", "authorized": True, "needs": None}
 ```
+
+If clearing the unattended steps fails at TDLib (a rejected database key, bad
+API credentials), the report carries an `error` field with the real reason and
+`needs` names it — it no longer guesses from the unchanged state.
+
+Stored secrets are per-profile: phone numbers, login emails and database keys
+are namespaced by the profile directory (application credentials stay shared),
+so two profiles on one machine cannot inherit each other's. Explicit
+environment values still win. A legacy shared database key is read only for a
+profile whose database already exists, and migrated to the per-profile entry
+once authorization succeeds with it.
 
 `TelegramClient` is a context manager, and `close()` shuts the TDLib client down
 cleanly.
@@ -77,14 +98,23 @@ client.call("deleteMessages", {...},
 ```
 
 The exception carries a `preview` dict — method, verdict, recorded reason,
-params — which is what the CLI prints. Show it to a human rather than
-suppressing it and retrying with the flag set.
+params — which is what the CLI prints (with credentials redacted). Show it to a
+human rather than suppressing it and retrying with the flag set.
+
+The verdict is computed for the exact request being sent
+(`safety.verdict(method, request)` is the one effective-verdict function the
+CLI raw call, MCP policy and `describe` all share): a request that spends —
+`paid_message_star_count > 0`, `allow_paid_broadcast`, a paid refund — is
+destructive however ordinary its method, an unpaid one is not. Methods other
+people can see (`viewMessages`, `openStory`, sponsored-chat views) are writes
+in the registry. A params `@type` that disagrees with the named method is
+rejected outright: it used to overwrite the gated method on the wire.
 
 An unknown method raises `RuntimeError` rather than defaulting to read. That is
 the registry failing closed.
 
-`send_request()` skips the gate entirely and exists for the auth handshake.
-Do not route ordinary calls through it.
+`send_request()` skips the gate and is restricted to the authorization
+handshake methods. Do not route ordinary calls through it.
 
 ## Domain modules
 
@@ -110,7 +140,17 @@ chats.leave(client, "@somegroup", allow_write=True, allow_destructive=True)
 ```
 
 `chats.resolve_id(client, ref)` turns `@handle`, a bare handle, or a numeric
-string into an `int` — use it before passing a chat into a raw `call()`.
+string into an `int` — use it before passing a chat into a raw `call()`. It
+also accepts an `int` already resolved, with no lookup: confirmation flows
+freeze a target that way (resolve once, before the gate) so a `@username`
+re-registered between preview and confirmation cannot retarget the call.
+
+`messages.forward()` waits for delivery by default (`wait=True, timeout=30`):
+confirmed copies come back under `messages`, undelivered ones under
+`failures`. Pass `wait=False` only when the client stays open. Likewise
+`messages.delete(..., revoke=False)` refuses supergroup/channel/secret chats
+(where TDLib always deletes for everyone) and checks delete-only-for-self
+permission before dispatching.
 
 ## Paging
 
@@ -124,10 +164,12 @@ for record in messages.iter_history(client, "@somegroup", since="7d", maximum=10
     ...
 ```
 
-`paginate()` in `tdelegram.paging` enforces per-walk dedup, stops when a page
-yields nothing fresh, finishes the current page after an out-of-window item, and
-guards against a cursor that does not advance. If you write a new pager, reuse it
-rather than looping by hand.
+`paginate()` in `tdelegram.paging` deduplicates within a page and against the
+previous page only (so a walk holds O(page) memory, not O(history)), stops when
+a page yields nothing fresh, finishes the current page after an out-of-window
+item, and guards against a cursor that does not advance. A zero
+`next_from_message_id` from search is the server's end-of-results and stops the
+walk. If you write a new pager, reuse it rather than looping by hand.
 
 ## Normalization
 
@@ -175,9 +217,14 @@ consumer degrades rather than growing without limit.
 | `TransportError` / `TelegramTimeoutError` | local failures |
 | `WriteConfirmationRequired` / `DestructiveConfirmationRequired` | the gate |
 
-`FloodWait` auto-retries **reads only**. Writes always raise, because
-re-sending a write after a flood wait is how people double-post — the decision
-belongs to the caller.
+`FloodWait` auto-retries **reads only**, sleeping the hinted delay in full
+(`FLOOD_WAIT_27`-style messages parse, fractional waits round up) within a
+cumulative `max_total_wait` budget — beyond the budget the `FloodWait` raises.
+Writes always raise, because re-sending a write after a flood wait is how
+people double-post — the decision belongs to the caller.
+
+Error 406 is special: TDLib's scheme says its message must not be processed or
+displayed, so `from_td_error` keeps the code and drops the server text.
 
 Note the names: `TelegramPermissionError` and `TelegramTimeoutError` deliberately
 do not shadow the builtins.

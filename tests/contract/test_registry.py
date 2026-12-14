@@ -115,6 +115,14 @@ MUST_BE_GATED = [
     "cancelRecoveryEmailAddressVerification",
     # star_count spends Telegram Stars on the query.
     "searchPublicPosts",
+    # Effects another person can see: a read receipt, a story view, an ad
+    # impression. Gated as writes in the shared registry, on every surface.
+    "viewMessages",
+    "openMessageContent",
+    "openStory",
+    "openSponsoredChat",
+    "viewSponsoredChat",
+    "viewVideoMessageAdvertisement",
 ]
 
 
@@ -182,6 +190,19 @@ MUST_BE_DESTRUCTIVE = [
     "sendPaymentForm",
     "searchPublicPosts",
     "leaveChat",
+    # Irreversible spending: gift consumption, purchases, transfers, refunds
+    # and paid-reaction commits.
+    "giftPremiumWithStars",
+    "craftGift",
+    "sellGift",
+    "processGiftPurchaseOffer",
+    "applyPremiumGiftCode",
+    "refundStarPayment",
+    "buyGiftUpgrade",
+    "upgradeGift",
+    "sendGiftPurchaseOffer",
+    "addPendingPaidMessageReaction",
+    "commitPendingPaidMessageReactions",
     # Already destructive before the audit; pinned so they stay that way.
     "deleteAccount",
     "deleteChatHistory",

@@ -47,9 +47,7 @@ def discover_library(explicit: str = "", config_value: str = "") -> str:
     """Resolve libtdjson in order: explicit -> env -> config -> find_library -> candidates."""
     for candidate in (explicit, os.environ.get("TDELEGRAM_TDJSON", ""), config_value):
         if candidate and Path(candidate).expanduser().exists():
-            return str(Path(candidate).expanduser())
-        if candidate and Path(candidate).exists():
-            return candidate
+            return str(Path(candidate).expanduser().resolve())
     found = ctypes.util.find_library("tdjson")
     if found:
         return found
@@ -71,7 +69,7 @@ def discover_library(explicit: str = "", config_value: str = "") -> str:
         candidates = ["tdjson.dll", "libtdjson.dll"]
     for candidate in candidates:
         if Path(candidate).exists():
-            return candidate
+            return str(Path(candidate).resolve())
     hint = INSTALL_HINTS.get(system, "install tdlib for your OS")
     raise RuntimeError(
         f"Could not find libtdjson. Tried find_library and {candidates}. Hint: {hint}."
@@ -105,9 +103,13 @@ class SessionLock:
         import fcntl
 
         if self._fd is not None:
+            fd, self._fd = self._fd, None
             try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-                os.close(self._fd)
+                fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            self._fd = None
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass

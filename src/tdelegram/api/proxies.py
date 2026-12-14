@@ -16,6 +16,26 @@ from tdelegram.client import TelegramClient
 _TELEGRAM_HOSTS = frozenset({"t.me", "www.t.me", "telegram.me", "telegram.dog"})
 
 
+def _describe_link(link: str) -> str:
+    """Scheme, host and port of a proxy link -- never its secret, password or query.
+
+    Parse failures are reported to terminals and error envelopes, and a proxy
+    link carries credentials by design, so echoing it (as these errors used
+    to) hands the secret to whoever reads the log.
+    """
+    try:
+        parts = urlsplit(link.strip())
+        host = parts.hostname or "?"
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        label = f"{parts.scheme or '?'}://{host}"
+        return f"{label}:{port}" if port is not None else label
+    except ValueError:
+        return "<unparseable proxy link>"
+
+
 def parse_proxy_link(link: str) -> dict[str, Any]:
     """A TDLib `proxy` object from a link in any of the forms proxies circulate in.
 
@@ -34,8 +54,8 @@ def parse_proxy_link(link: str) -> dict[str, Any]:
         parts = urlsplit(text)
         host = (parts.hostname or "").lower()
         port = parts.port
-    except ValueError as exc:
-        raise ValueError(f"Not a usable proxy link: {link!r} ({exc}).") from None
+    except ValueError:
+        raise ValueError(f"Not a usable proxy link: {_describe_link(link)}.") from None
     scheme = parts.scheme.lower()
     if scheme == "tg" or (scheme in ("http", "https") and host in _TELEGRAM_HOSTS):
         kind = host if scheme == "tg" else parts.path.strip("/").lower()
@@ -43,7 +63,7 @@ def parse_proxy_link(link: str) -> dict[str, Any]:
         if kind == "proxy":
             secret = query.get("secret", "")
             if not secret:
-                raise ValueError(f"MTProto proxy link has no secret: {link!r}.")
+                raise ValueError(f"MTProto proxy link has no secret: {_describe_link(link)}.")
             proxy_type: dict[str, Any] = {"@type": "proxyTypeMtproto", "secret": secret}
         elif kind == "socks":
             proxy_type = {
@@ -52,7 +72,7 @@ def parse_proxy_link(link: str) -> dict[str, Any]:
                 "password": query.get("pass", ""),
             }
         else:
-            raise ValueError(f"Not a proxy link: {link!r}.")
+            raise ValueError(f"Not a proxy link: {_describe_link(link)}.")
         return _proxy(query.get("server", ""), query.get("port", ""), proxy_type, link)
     credentials = {
         "username": unquote(parts.username or ""),
@@ -65,7 +85,7 @@ def parse_proxy_link(link: str) -> dict[str, Any]:
             host, port, {"@type": "proxyTypeHttp", **credentials, "http_only": False}, link
         )
     raise ValueError(
-        f"Not a proxy link: {link!r}. Expected tg://proxy, t.me/proxy, tg://socks, "
+        f"Not a proxy link: {_describe_link(link)}. Expected tg://proxy, t.me/proxy, tg://socks, "
         "socks5://host:port or http://host:port."
     )
 
@@ -78,13 +98,13 @@ def _query(raw: str) -> dict[str, str]:
 
 def _proxy(server: str, port: Any, proxy_type: dict[str, Any], link: str) -> dict[str, Any]:
     if not server:
-        raise ValueError(f"Proxy link names no server: {link!r}.")
+        raise ValueError(f"Proxy link names no server: {_describe_link(link)}.")
     try:
         number = int(port)
     except (TypeError, ValueError):
-        raise ValueError(f"Proxy link has no valid port: {link!r}.") from None
+        raise ValueError(f"Proxy link has no valid port: {_describe_link(link)}.") from None
     if not 0 < number < 65536:
-        raise ValueError(f"Proxy port out of range in {link!r}.")
+        raise ValueError(f"Proxy port out of range in {_describe_link(link)}.")
     return {"@type": "proxy", "server": server, "port": number, "type": proxy_type}
 
 

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any
 
 from tdelegram import normalize
 from tdelegram.client import TelegramClient
 from tdelegram.errors import TelegramError
+
+# One entry per distinct sender, evicted oldest-first: an export holds a
+# SenderNames for the whole walk, and an uncapped cache made that walk
+# O(senders) in memory whatever the page discipline elsewhere.
+SENDER_CACHE_SIZE = 512
 
 
 class SenderNames:
@@ -19,16 +25,21 @@ class SenderNames:
 
     def __init__(self, client: TelegramClient) -> None:
         self._client = client
-        self._cache: dict[tuple[Any, Any], str | None] = {}
+        self._cache: OrderedDict[tuple[Any, Any], str | None] = OrderedDict()
 
     def __call__(self, sender: dict[str, Any] | None) -> str | None:
         if not sender:
             return None
         kind = sender.get("@type")
         key = (kind, sender.get("user_id", sender.get("chat_id")))
-        if key not in self._cache:
-            self._cache[key] = self._lookup(sender)
-        return self._cache[key]
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        value = self._lookup(sender)
+        self._cache[key] = value
+        while len(self._cache) > SENDER_CACHE_SIZE:
+            self._cache.popitem(last=False)
+        return value
 
     def _lookup(self, sender: dict[str, Any]) -> str | None:
         try:

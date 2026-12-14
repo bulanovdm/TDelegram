@@ -29,7 +29,7 @@ Placed before the subcommand: `tdelegram --format json chat list`.
 | `--profile NAME` | profile under `~/.tdelegram/` (default `default`) |
 | `--session-dir PATH` | use this directory as the profile directory |
 | `--format jsonl\|json\|table\|text` | `jsonl` default; `text` is plain lines for reading or a screen reader; never parse `table` or `text` |
-| `--output FILE` | append to a file instead of stdout |
+| `--output FILE` | write to a file instead of stdout — appends for `jsonl`/`text`/`table`; for `json`, one fresh streamed array (the file is truncated first) |
 | `--yes` | perform mutating operations rather than previewing |
 | `--verbose` | extra diagnostics on stderr (library path, profile dir) |
 | `--no-retry` | disable automatic `FloodWait` retry on reads |
@@ -50,7 +50,7 @@ Placed before the subcommand: `tdelegram --format json chat list`.
 
 | Command | Gate | Options |
 |---|---|---|
-| `chat list` | read | `--scope main\|archive\|all`, `--limit`, `--unread` |
+| `chat list` | read | `--scope main\|archive\|all`, `--limit`, `--unread` — no 1000-chat ceiling; the walk loads past the first `getChats` page |
 | `chat info <chat>` | read | normalized record (title, type, `is_forum`, counts) |
 | `chat resolve <chat>` | read | the raw TDLib chat object |
 | `chat history` | read | `--chat`, `--limit`, `--since`, `--until`, `--sender`, `--topic`, `--contains` |
@@ -95,11 +95,11 @@ mention the account.
 | `msg search` | read | `--query`, `--limit`, `--since`, `--until` — global, across chats |
 | `msg send` | write | `--chat`, `--text`, `--parse-mode markdown\|html`, `--reply-to`, `--topic`, `--silent`, `--schedule 2h\|ISO-8601`, `--timeout` — waits for Telegram to confirm and prints the message as sent; exit 1 if it was refused or not confirmed within `--timeout` seconds (default 30) |
 | `msg edit` | write | `--chat`, `--id`, `--text`, `--parse-mode` |
-| `msg forward` | write | `--from`, `--to`, `--id` (repeatable) |
+| `msg forward` | write | `--from`, `--to`, `--id` (1–100 in increasing order), `--timeout` (default 30 seconds). Waits for each copy and exits 1 on partial failure. Each entry under `failures` includes the original `source_message_id`. |
 | `msg react` | write | `--chat`, `--id`, `--emoji` |
 | `msg transcribe` | write | `--chat`, `--id`, `--timeout` — free when already transcribed |
 | `msg poll` | write | `--chat`, `--id`, `--option` (repeatable) — votes in a poll |
-| `msg delete` | **destructive** | `--chat`, `--id` (repeatable), `--only-for-me` — deletes for everyone by default |
+| `msg delete` | **destructive** | `--chat`, `--id` (repeatable), `--only-for-me` — deletes for everyone by default; `--only-for-me` is *refused* in supergroups, channels and secret chats, where TDLib always deletes for everyone regardless of the flag |
 | `msg delete-mine` | **destructive** | `--chat`, `--since`, `--until`, `--limit` — your own messages, for everyone |
 
 `msg transcribe` returns the words of a voice or video message. Once anyone has
@@ -117,6 +117,9 @@ time, stepping around any single message Telegram refuses to delete. Messages
 posted *as a channel* are the channel's, and are left alone. On a `FloodWait`
 it stops; run it again and it continues with what is left.
 
+All `--limit` options must be at least 1 — `0` or a negative value is a usage
+error before anything runs, in the CLI and in the library alike.
+
 `--parse-mode markdown` is **MarkdownV2**: bold is `*bold*`, italic `_italic_`,
 underline `__underline__`, strikethrough `~struck~`, code `` `code` ``.
 `**bold**` is *not* bold in V2 — it produces plain text with the asterisks
@@ -126,7 +129,7 @@ stripped and no formatting, silently. Use `html` if you want `<b>`/`<i>`.
 
 | Command | Gate | Notes |
 |---|---|---|
-| `media download <file_id>` | read | writes to local disk only, which is why it is a read |
+| `media download <file_id>` | read | writes to local disk only, which is why it is a read; returns only once the download is confirmed complete |
 | `media upload` | write | `--chat`, `--path`, `--caption`, `--timeout` — sends a file as a document and waits for Telegram to confirm it; exit 1 if it was refused or the upload stalled for `--timeout` seconds (default 60). Warns first if the chat holds an earlier send that never went out (see *A message stays unsent* in troubleshooting) |
 | `contact list` | read | one user record per contact |
 | `user info <user>` | read | a user id, `@username`, or `me` |
@@ -143,7 +146,12 @@ stripped and no formatting, silently. Use `html` if you want `<b>`/`<i>`.
 
 `admin promote` is destructive because it goes through `setChatMemberStatus`,
 the same method that can ban. The gate is per method, not per payload, so the
-method takes the verdict of the worst thing it can express.
+method takes the verdict of the worst thing it can express. A `--title` is
+validated before anything changes (basic groups and supergroups only, at most
+16 characters, no emoji), is shown in the preview as the follow-up
+`setChatMemberTag` call, and if that call fails after the promotion itself
+succeeded the result says so (`title_applied: false`) rather than reporting a
+plain failure.
 
 ## bot, story, secret, proxy
 
@@ -202,6 +210,10 @@ tdelegram call --request '{"@type":"getChatMember","chat_id":-100123,"member_id"
 Reaches any of the 1022 TDLib methods. It exists because no CLI surface covers
 all of them — not because it bypasses anything. Without `--yes` it previews and
 exits 2 exactly like a named command, and an unrecognized `@type` fails closed.
+The verdict is judged on the exact request: a raw send carrying
+`paid_message_star_count > 0` or `allow_paid_broadcast` previews — and is
+refused without it — as *destructive*, typed name included, while the same
+method unpaid stays a write.
 
 Every request is checked against the TDLib schema the build was made from, and
 refused with exit 2 if a field is unknown or has the wrong JSON type. That is

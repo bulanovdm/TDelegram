@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from tdelegram.auth import response_for_state
 
 
@@ -47,6 +49,16 @@ def test_wait_tdlib_parameters() -> None:
     req = _req("authorizationStateWaitTdlibParameters")
     assert req is not None and req["@type"] == "setTdlibParameters"
     assert req["api_id"] == 123
+
+
+def test_tdlib_parameters_report_the_installed_version() -> None:
+    import tdelegram
+    from tdelegram.auth import tdlib_parameters
+
+    params = tdlib_parameters(
+        api_id=1, api_hash="h", database_directory="/tmp/db", files_directory="/tmp/f"
+    )
+    assert params["application_version"] == tdelegram.__version__
 
 
 def test_the_database_key_rides_in_the_parameters() -> None:
@@ -268,7 +280,29 @@ def test_run_auth_ignores_repeated_state_and_noise() -> None:
 
 
 def test_run_auth_retries_when_send_returns_error() -> None:
-    """A rejected code leaves the state open so the next update re-prompts."""
+    """A rejected code is retried at once, without waiting for another update."""
+    client = DormantClient({"getAuthorizationState": {"@type": "authorizationStateWaitCode"}})
+    attempts = {"n": 0}
+
+    def _send(request: dict[str, Any]) -> dict[str, Any]:
+        client.sent.append(request)
+        if request["@type"] == "checkAuthenticationCode":
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return {"@type": "error", "code": 400, "message": "PHONE_CODE_INVALID"}
+            client.emit("authorizationStateReady")
+        return client._replies.get(str(request.get("@type")), {"@type": "ok"})
+
+    client.send_request = _send  # type: ignore[method-assign]
+    assert _run(client) == {"@type": "ok"}
+    codes = [s for s in client.types_sent() if s == "checkAuthenticationCode"]
+    assert len(codes) == 2, "error response must not latch the state shut"
+
+
+def test_run_auth_gives_up_after_bounded_code_retries() -> None:
+    """A repeatedly rejected stored code surfaces instead of looping to timeout."""
+    from tdelegram.errors import InvalidRequest
+
     client = DormantClient(
         {
             "getAuthorizationState": {"@type": "authorizationStateWaitCode"},
@@ -279,8 +313,48 @@ def test_run_auth_retries_when_send_returns_error() -> None:
             },
         }
     )
-    client.emit("authorizationStateWaitCode")
-    client.emit("authorizationStateReady")
-    assert _run(client) == {"@type": "ok"}
+    with pytest.raises(InvalidRequest):
+        _run(client)
     codes = [s for s in client.types_sent() if s == "checkAuthenticationCode"]
-    assert len(codes) == 2, "error response must not latch the state shut"
+    assert len(codes) == 3
+
+
+def test_run_auth_surfaces_tdlib_parameter_failures_at_once() -> None:
+    """A rejected database key must not look like missing credentials or a timeout."""
+    client = DormantClient(
+        {
+            "getAuthorizationState": {"@type": "authorizationStateWaitTdlibParameters"},
+            "setTdlibParameters": {
+                "@type": "error",
+                "code": 400,
+                "message": "DATABASE_ENCRYPTION_KEY_INVALID",
+            },
+        }
+    )
+    with pytest.raises(Exception, match="DATABASE_ENCRYPTION_KEY_INVALID"):  # noqa: B017
+        _run(client)
+    assert client.types_sent().count("setTdlibParameters") == 1
+
+
+def test_current_state_reports_the_tdlib_error_not_a_guess() -> None:
+    from tdelegram.auth import current_state
+
+    client = DormantClient(
+        {
+            "getAuthorizationState": {"@type": "authorizationStateWaitTdlibParameters"},
+            "setTdlibParameters": {
+                "@type": "error",
+                "code": 400,
+                "message": "API_ID_INVALID",
+            },
+        }
+    )
+    report = current_state(
+        client,
+        StaticProvider(),
+        database_directory="/tmp/db",
+        files_directory="/tmp/files",
+    )
+    assert report["authorized"] is False
+    assert "API_ID_INVALID" in report["needs"]
+    assert "API_ID_INVALID" in report["error"]

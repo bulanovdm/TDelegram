@@ -25,9 +25,22 @@ def set_profile(
 ) -> dict[str, Any]:
     results: dict[str, Any] = {}
     if first_name is not None or last_name is not None:
+        # setName always carries both fields, so an omitted part must be
+        # filled from the current profile -- sending "" wiped the existing
+        # last name when only the first was being changed (and vice versa).
+        if first_name is None or last_name is None:
+            me = client.call("getMe", {})
+            if first_name is None:
+                first_name = str(me.get("first_name") or "")
+            if last_name is None:
+                last_name = str(me.get("last_name") or "")
+        if not 1 <= len(first_name) <= 64:
+            raise ValueError("first_name must be 1-64 characters.")
+        if len(last_name) > 64:
+            raise ValueError("last_name must be at most 64 characters.")
         results["name"] = client.call(
             "setName",
-            {"first_name": first_name or "", "last_name": last_name or ""},
+            {"first_name": first_name, "last_name": last_name},
             allow_write=allow_write,
         )
     if bio is not None:

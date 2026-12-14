@@ -29,6 +29,8 @@ def list_topics(
 ) -> dict[str, Any]:
     from tdelegram.api.chats import resolve_id
 
+    if not 1 <= limit <= 100:
+        raise ValueError(f"limit must be between 1 and 100, got {limit!r}.")
     return client.call(
         "getForumTopics",
         {
@@ -53,7 +55,8 @@ def _topic_key(topic: dict[str, Any]) -> tuple[Any, ...]:
     tid = info.get("forum_topic_id")
     if isinstance(tid, int):
         return ("id", tid)
-    return ("fallback", str(info.get("name")), int(topic.get("last_message_date", 0) or 0))
+    last_date = (topic.get("last_message") or {}).get("date", 0)
+    return ("fallback", str(info.get("name")), int(last_date or 0))
 
 
 def iter_topics(client: TelegramClient, chat_ref: str) -> Iterator[dict[str, Any]]:
@@ -83,19 +86,40 @@ def iter_topics(client: TelegramClient, chat_ref: str) -> Iterator[dict[str, Any
         topics: list[dict[str, Any]] = result.get("topics", [])
         if not topics:
             return
-        fresh = [t for t in topics if _topic_key(t) not in seen]
+        fresh = []
+        for topic in topics:
+            key = _topic_key(topic)
+            if key not in seen:
+                seen.add(key)
+                fresh.append(topic)
         if not fresh:
             return
-        for topic in fresh:
-            seen.add(_topic_key(topic))
-            yield topic
-        last = topics[-1]
-        info = last.get("info") or {}
-        new_triple = (
-            int(last.get("last_message_date", 0) or 0),
-            int((last.get("last_message") or {}).get("id", 0) or 0),
-            int(info.get("forum_topic_id", 0) or 0),
-        )
+        yield from fresh
+        # The server returns the next cursor triple outright; deriving it
+        # from the last topic used a field forumTopic does not have
+        # (last_message_date), so offset_date was always 0 and pages
+        # repeated topics already seen. The derived form (from the real
+        # last_message fields) is only a fallback for replies without it.
+        if any(
+            k in result
+            for k in ("next_offset_date", "next_offset_message_id", "next_offset_forum_topic_id")
+        ):
+            new_triple = (
+                int(result.get("next_offset_date", 0) or 0),
+                int(result.get("next_offset_message_id", 0) or 0),
+                int(result.get("next_offset_forum_topic_id", 0) or 0),
+            )
+            if new_triple == (0, 0, 0):
+                return
+        else:
+            last = topics[-1]
+            info = last.get("info") or {}
+            last_message = last.get("last_message") or {}
+            new_triple = (
+                int(last_message.get("date", 0) or 0),
+                int(last_message.get("id", 0) or 0),
+                int(info.get("forum_topic_id", 0) or 0),
+            )
         # Offset-triple didn't advance -> stop, or this loops forever.
         if new_triple == (offset_date, offset_message_id, offset_topic_id):
             return

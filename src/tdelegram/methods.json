@@ -88,12 +88,12 @@
     "verdict": "write"
   },
   "addPendingLiveStoryReaction": {
-    "reason": "heuristic: addPendingLiveStoryReaction mutates remote or account state",
-    "verdict": "write"
+    "reason": "commits a paid reaction; Telegram Stars leave",
+    "verdict": "destructive"
   },
   "addPendingPaidMessageReaction": {
-    "reason": "heuristic: addPendingPaidMessageReaction mutates remote or account state",
-    "verdict": "write"
+    "reason": "commits a paid reaction; Telegram Stars leave",
+    "verdict": "destructive"
   },
   "addPollOption": {
     "reason": "heuristic: addPollOption mutates remote or account state",
@@ -192,8 +192,8 @@
     "verdict": "write"
   },
   "applyPremiumGiftCode": {
-    "reason": "heuristic: applyPremiumGiftCode mutates remote or account state",
-    "verdict": "write"
+    "reason": "redeems a single-use Premium gift code",
+    "verdict": "destructive"
   },
   "approveSuggestedPost": {
     "reason": "heuristic: approveSuggestedPost mutates remote or account state",
@@ -220,8 +220,8 @@
     "verdict": "write"
   },
   "buyGiftUpgrade": {
-    "reason": "heuristic: buyGiftUpgrade mutates remote or account state",
-    "verdict": "write"
+    "reason": "spends Telegram Stars on a gift upgrade",
+    "verdict": "destructive"
   },
   "canBotSendMessages": {
     "reason": "heuristic: can* lookup without remote mutation",
@@ -444,12 +444,12 @@
     "verdict": "write"
   },
   "commitPendingLiveStoryReactions": {
-    "reason": "heuristic: commitPendingLiveStoryReactions mutates remote or account state",
-    "verdict": "write"
+    "reason": "commits paid reactions; Telegram Stars leave",
+    "verdict": "destructive"
   },
   "commitPendingPaidMessageReactions": {
-    "reason": "heuristic: commitPendingPaidMessageReactions mutates remote or account state",
-    "verdict": "write"
+    "reason": "commits paid reactions; Telegram Stars leave",
+    "verdict": "destructive"
   },
   "composeRichMessageWithAi": {
     "reason": "heuristic: composeRichMessageWithAi mutates remote or account state",
@@ -476,8 +476,8 @@
     "verdict": "write"
   },
   "craftGift": {
-    "reason": "heuristic: craftGift mutates remote or account state",
-    "verdict": "write"
+    "reason": "permanently consumes the selected gifts",
+    "verdict": "destructive"
   },
   "createBasicGroupChat": {
     "reason": "heuristic: createBasicGroupChat mutates remote or account state",
@@ -2316,8 +2316,8 @@
     "verdict": "read"
   },
   "giftPremiumWithStars": {
-    "reason": "heuristic: giftPremiumWithStars mutates remote or account state",
-    "verdict": "write"
+    "reason": "buys Premium with Telegram Stars; funds leave",
+    "verdict": "destructive"
   },
   "hideContactCloseBirthdays": {
     "reason": "heuristic: hideContactCloseBirthdays mutates remote or account state",
@@ -2376,8 +2376,8 @@
     "verdict": "write"
   },
   "launchPrepaidGiveaway": {
-    "reason": "heuristic: launchPrepaidGiveaway mutates remote or account state",
-    "verdict": "write"
+    "reason": "spends Telegram Stars on a giveaway",
+    "verdict": "destructive"
   },
   "leaveChat": {
     "reason": "a private chat cannot be rejoined without a new invite",
@@ -2452,16 +2452,16 @@
     "verdict": "read"
   },
   "openMessageContent": {
-    "reason": "marks content viewed; local state only",
-    "verdict": "read"
+    "reason": "marks message content viewed; visible to others",
+    "verdict": "write"
   },
   "openSponsoredChat": {
-    "reason": "local or read-receipt state only; no remote mutation",
-    "verdict": "read"
+    "reason": "registers a sponsored-chat view with the advertiser",
+    "verdict": "write"
   },
   "openStory": {
-    "reason": "local or read-receipt state only; no remote mutation",
-    "verdict": "read"
+    "reason": "the poster sees a story view",
+    "verdict": "write"
   },
   "openWebApp": {
     "reason": "starts a bot web-app session; the bot is notified",
@@ -2516,8 +2516,8 @@
     "verdict": "write"
   },
   "processGiftPurchaseOffer": {
-    "reason": "heuristic: processGiftPurchaseOffer mutates remote or account state",
-    "verdict": "write"
+    "reason": "settles a pending gift purchase offer",
+    "verdict": "destructive"
   },
   "processPushNotification": {
     "reason": "heuristic: processPushNotification mutates remote or account state",
@@ -2584,8 +2584,8 @@
     "verdict": "destructive"
   },
   "refundStarPayment": {
-    "reason": "heuristic: refundStarPayment mutates remote or account state",
-    "verdict": "write"
+    "reason": "reverses a star payment; funds move",
+    "verdict": "destructive"
   },
   "registerDevice": {
     "reason": "heuristic: registerDevice mutates remote or account state",
@@ -3040,8 +3040,8 @@
     "verdict": "read"
   },
   "sellGift": {
-    "reason": "heuristic: sellGift mutates remote or account state",
-    "verdict": "write"
+    "reason": "sells a received gift for Telegram Stars",
+    "verdict": "destructive"
   },
   "sendAuthenticationFirebaseSms": {
     "reason": "heuristic: sendAuthenticationFirebaseSms mutates remote or account state",
@@ -3096,8 +3096,8 @@
     "verdict": "destructive"
   },
   "sendGiftPurchaseOffer": {
-    "reason": "heuristic: sendGiftPurchaseOffer mutates remote or account state",
-    "verdict": "write"
+    "reason": "commits to buying a gift at a price",
+    "verdict": "destructive"
   },
   "sendGroupCallMessage": {
     "reason": "heuristic: sendGroupCallMessage mutates remote or account state",
@@ -4052,8 +4052,8 @@
     "verdict": "write"
   },
   "upgradeGift": {
-    "reason": "heuristic: upgradeGift mutates remote or account state",
-    "verdict": "write"
+    "reason": "spends Telegram Stars upgrading a gift",
+    "verdict": "destructive"
   },
   "uploadStickerFile": {
     "reason": "heuristic: uploadStickerFile mutates remote or account state",
@@ -4064,24 +4064,24 @@
     "verdict": "write"
   },
   "viewMessages": {
-    "reason": "marks messages read; local/read-receipt state only",
-    "verdict": "read"
+    "reason": "marks messages read; the sender sees a read receipt",
+    "verdict": "write"
   },
   "viewPremiumFeature": {
     "reason": "local or read-receipt state only; no remote mutation",
     "verdict": "read"
   },
   "viewSponsoredChat": {
-    "reason": "local or read-receipt state only; no remote mutation",
-    "verdict": "read"
+    "reason": "registers an ad impression with the advertiser",
+    "verdict": "write"
   },
   "viewTrendingStickerSets": {
     "reason": "local or read-receipt state only; no remote mutation",
     "verdict": "read"
   },
   "viewVideoMessageAdvertisement": {
-    "reason": "local or read-receipt state only; no remote mutation",
-    "verdict": "read"
+    "reason": "registers a video ad impression",
+    "verdict": "write"
   },
   "writeGeneratedFilePart": {
     "reason": "heuristic: writeGeneratedFilePart mutates remote or account state",

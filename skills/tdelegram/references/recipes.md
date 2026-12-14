@@ -155,7 +155,9 @@ steady trickle of `updateUserStatus` and friends.
 ## Download a file
 
 `file_id` comes from the message record's `media`. `media download` writes to
-local disk and makes no remote change, which is why it is a read.
+local disk and makes no remote change, which is why it is a read. It returns
+only once the download is confirmed complete — a local path can exist while
+bytes are still arriving, and that partial file used to be reported as done.
 
 ```bash
 tdelegram chat history --chat somechat --limit 20 2>/dev/null \
@@ -180,7 +182,10 @@ jq -s 'sort_by(.message_id)[]' ~/backups/somechannel/messages.jsonl \
 
 A long history is rate-limited, and reads back off on their own. Stopping it —
 Ctrl-C, or `--limit 2000` per run — costs nothing: the next run resumes where
-it stopped. Only a hard kill between checkpoints can repeat records, at most a
+it stopped. The summary's `complete` is trustworthy: an interrupted catch-up
+(the newer direction) reports `false` while its saved gap is open, and a walk
+that stalls on a repeated page is not mistaken for the beginning of history.
+Only a hard kill between checkpoints can repeat records, at most a
 hundred; dedupe on `message_id` if one did. Media a
 chat protects from saving are skipped with a note in the record, not
 downloaded. Under Docker, `--out` must be inside a mounted directory (`/work`

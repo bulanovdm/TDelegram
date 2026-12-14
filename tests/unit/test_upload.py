@@ -381,6 +381,57 @@ def test_unsent_looks_at_no_more_than_the_newest_fifty(
     assert len(asked) == requests, "a scan of fifty messages, not the whole history"
 
 
+def test_download_waits_until_the_file_is_actually_complete(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    """A local path with bytes still arriving is not a downloaded file."""
+    transport.add_simple_response(
+        "downloadFile",
+        {
+            "@type": "file",
+            "id": 9,
+            "local": {
+                "path": "/tmp/partial.bin",
+                "is_downloading_active": True,
+                "is_downloading_completed": False,
+            },
+        },
+    )
+    transport.add_simple_response(
+        "getFile",
+        {
+            "@type": "file",
+            "id": 9,
+            "local": {
+                "path": "/tmp/partial.bin",
+                "is_downloading_active": False,
+                "is_downloading_completed": True,
+            },
+        },
+    )
+    result = media_api.download(client, 9, timeout=30.0)
+    assert result["local"]["is_downloading_completed"] is True
+
+
+def test_download_raises_instead_of_returning_a_partial_file(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    transport.add_simple_response(
+        "downloadFile",
+        {
+            "@type": "file",
+            "id": 9,
+            "local": {
+                "path": "/tmp/partial.bin",
+                "is_downloading_active": True,
+                "is_downloading_completed": False,
+            },
+        },
+    )
+    with pytest.raises(TelegramTimeoutError, match="did not complete"):
+        media_api.download(client, 9, timeout=0.5)
+
+
 def test_a_chat_tdlib_refuses_to_resolve_is_no_news_either(
     client: TelegramClient, transport: FakeTransport
 ) -> None:

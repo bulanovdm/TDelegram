@@ -14,11 +14,17 @@ def can_post_story(client: TelegramClient, chat_ref: str = "me") -> dict[str, An
 
 
 def list_archived_stories(
-    client: TelegramClient, chat_ref: str, *, limit: int = 20
+    client: TelegramClient,
+    chat_ref: str,
+    *,
+    limit: int = 20,
+    from_story_id: int = 0,
 ) -> dict[str, Any]:
+    if limit < 1:
+        raise ValueError(f"limit must be positive, got {limit!r}.")
     return client.call(
         "getChatArchivedStories",
-        {"chat_id": resolve_id(client, chat_ref), "from_story_id": 0, "limit": limit},
+        {"chat_id": resolve_id(client, chat_ref), "from_story_id": from_story_id, "limit": limit},
     )
 
 

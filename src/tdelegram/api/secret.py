@@ -32,6 +32,8 @@ def close_secret(
 def search_secret(
     client: TelegramClient, chat_ref: str, query: str, *, limit: int = 20
 ) -> dict[str, Any]:
+    if not 1 <= limit <= 100:
+        raise ValueError(f"limit must be between 1 and 100, got {limit!r}.")
     return client.call(
         "searchSecretMessages",
         {

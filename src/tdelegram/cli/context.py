@@ -73,15 +73,17 @@ def make_client(
         lock.acquire()
     try:
         library = discover_library()
-    except RuntimeError:
+        if ctx.verbose:
+            warn(f"Using libtdjson: {library}")
+            warn(f"Profile dir: {profile_dir}")
+        transport = TdJsonTransport(library)
+        client = TelegramClient(transport, default_timeout=ctx.timeout)
+    except BaseException:
+        # Every failure after the lock was taken releases it: a leaked lock
+        # wedged the profile until the process died.
         if lock is not None:
             lock.release()
         raise
-    if ctx.verbose:
-        warn(f"Using libtdjson: {library}")
-        warn(f"Profile dir: {profile_dir}")
-    transport = TdJsonTransport(library)
-    client = TelegramClient(transport, default_timeout=ctx.timeout)
     if ctx.no_retry:
         client.disable_retry()
     # Store dirs for auth.
@@ -95,10 +97,12 @@ def make_client(
         try:
             ensure_login(client, ctx)
             catch_up(client, ctx)
-        except Exception:
-            client.close()
-            if lock is not None:
-                lock.release()
+        except BaseException:
+            try:
+                client.close()
+            finally:
+                if lock is not None:
+                    lock.release()
             raise
     return client, lock
 
@@ -109,7 +113,11 @@ def ensure_login(client: TelegramClient, ctx: Ctx) -> None:
     files_dir = profile_dir / "files"
     db_dir.mkdir(parents=True, exist_ok=True)
     files_dir.mkdir(parents=True, exist_ok=True)
-    provider = ConsoleCredentialProvider(base_dir=getattr(client, "_base_dir", None))
+    provider = ConsoleCredentialProvider(
+        base_dir=getattr(client, "_base_dir", None),
+        profile_dir=profile_dir,
+        database_directory=db_dir,
+    )
     # Prime TDLib params via auth handshake if needed; run_auth drives updates.
     run_auth(
         client,
@@ -150,7 +158,11 @@ def open_profile(ctx: Ctx, client: TelegramClient) -> dict[str, Any]:
     database is open, whether or not the account is logged in.
     """
     profile_dir: Path = getattr(client, "_profile_dir", base_dir(ctx) / "profiles" / ctx.profile)
-    provider = NonInteractiveCredentialProvider(base_dir=getattr(client, "_base_dir", None))
+    provider = NonInteractiveCredentialProvider(
+        base_dir=getattr(client, "_base_dir", None),
+        profile_dir=profile_dir,
+        database_directory=profile_dir / "tdlib",
+    )
     return current_state(
         client,
         provider,
@@ -228,23 +240,37 @@ def session(ctx: Ctx, *, login: bool = True) -> Iterator[TelegramClient]:
                 lock.release()
 
 
-def show_preview(exc: ConfirmationRequired) -> None:
+def show_preview(exc: ConfirmationRequired, following: Any = None) -> None:
     """Put what a gated call would do on stderr, for a human to judge."""
     from tdelegram import safety
 
     body = safety.confirmation_body(exc)
+    if following is not None:
+        # Secondary operations the confirmed run will also perform (an admin
+        # title after the promotion, say) belong in the preview: approving
+        # the first call must not silently approve the rest.
+        body["following"] = following
     warn(json.dumps({"confirmation_required": body}, indent=2, ensure_ascii=False))
 
 
-def perform(ctx: Ctx, action: Callable[[bool, bool], T]) -> T:
+def perform(
+    ctx: Ctx, action: Callable[[bool, bool], T], *, following: Any = None
+) -> T:
     """Run `action(allow_write, allow_destructive)` under the CLI's gate rules.
 
     Without --yes, the first gated call raises: its preview goes to stderr and
     the command exits 2. With --yes, writes run and a destructive call stops
     once more for its method name at a terminal; confirmed, the action runs
-    again with both permissions. Whatever it read before the gated call is
-    simply read again -- which is why an action must make its destructive call
-    before any write: a write made first would be made twice.
+    again with both permissions.
+
+    The action therefore runs twice, so it must not resolve anything on the
+    second run that it resolved on the first: a `@username` freed and
+    re-registered between preview and typed confirmation would otherwise
+    retarget the confirmed call at a different chat than the one previewed.
+    Destructive call sites resolve their targets once, before `perform`, and
+    pass numeric ids in. An action must also make its destructive call before
+    any write: a write made first would be made twice. `following` describes
+    secondary operations the confirmed run will perform, shown in the preview.
 
     A `write` needs --yes. A `destructive` needs --yes *and* its typed name.
     The name used to be an alternative to --yes rather than an addition, so
@@ -253,7 +279,7 @@ def perform(ctx: Ctx, action: Callable[[bool, bool], T]) -> T:
     try:
         return action(ctx.yes, False)
     except ConfirmationRequired as exc:
-        show_preview(exc)
+        show_preview(exc, following)
         if not ctx.yes:
             warn("Preview only: re-run with --yes to perform.")
             raise SystemExit(2) from None

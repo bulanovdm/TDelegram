@@ -72,21 +72,40 @@ class DestructiveConfirmationRequired(ConfirmationRequired):
 
 
 def parse_retry_after(message: str) -> int:
-    """Extract retry seconds from a FLOOD_WAIT / SLOWMODE_WAIT message."""
+    """Extract retry seconds from a FLOOD_WAIT / SLOWMODE_WAIT message.
+
+    Telegram writes the wait in several shapes -- `FLOOD_WAIT_27`,
+    `SLOWMODE_WAIT_12`, `retry_after 9`, `retry after 5`, `wait 2.5` -- and
+    the underscore forms used to parse as zero, so the retry policy fell
+    back to a short exponential delay and retried far earlier than told.
+    Fractional waits round up: retrying early is what gets an account
+    rate-limited harder.
+    """
+    import math
     import re
 
-    match = re.search(r"retry after (\d+)", message, re.IGNORECASE)
-    if match:
-        return int(match.group(1))
-    match = re.search(r"wait (\d+)", message, re.IGNORECASE)
-    if match:
-        return int(match.group(1))
+    patterns = (
+        r"(?:flood|slowmode)[_\s]+wait[_\s]+(\d+(?:\.\d+)?)",
+        r"retry[_\s]+after[_\s]*(\d+(?:\.\d+)?)",
+        r"wait[_\s]+(\d+(?:\.\d+)?)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, message, re.IGNORECASE)
+        if match:
+            return math.ceil(float(match.group(1)))
     return 0
 
 
 def from_td_error(obj: dict[str, Any], method: str = "") -> TelegramError:
     """Map a TDLib `error` object to the exception hierarchy."""
     code = int(obj.get("code", 0))
+    if code == 406:
+        # TDLib's scheme is explicit: a 406 error message "must not be
+        # processed in any way and must not be displayed to the user". Keep
+        # the code, drop the server text entirely -- including from the
+        # flood check below, which a stray "retry after" in a 406 message
+        # used to turn into a retryable FloodWait.
+        return TelegramError(406, "", method)
     message = str(obj.get("message", "unknown error"))
     lowered = message.lower()
     if "flood" in lowered or code == 429 or "slowmode" in lowered or "retry after" in lowered:
@@ -115,12 +134,28 @@ class RetryPolicy:
     base_delay: float = 1.0
 
     def delay_for(self, attempt: int, retry_after: int) -> float:
-        hinted = float(retry_after) if retry_after > 0 else self.base_delay * (2.0**attempt)
-        return min(hinted, self.max_total_wait)
+        # Check the uncapped delay against the remaining budget before sleeping.
+        return float(retry_after) if retry_after > 0 else self.base_delay * (2.0**attempt)
 
 
-def should_retry_read(error: TelegramError, attempt: int, policy: RetryPolicy) -> bool:
-    return isinstance(error, FloodWait) and attempt < policy.max_attempts
+def should_retry_read(
+    error: TelegramError,
+    attempt: int,
+    policy: RetryPolicy,
+    waited: float = 0.0,
+    delay: float = 0.0,
+) -> bool:
+    """Whether a FloodWait on a read may be slept through and retried.
+
+    Bounded by attempts and by the cumulative `max_total_wait` budget: the
+    server's own hinted delay counts against the budget, so a hint larger
+    than what is left raises instead of sleeping past it.
+    """
+    return (
+        isinstance(error, FloodWait)
+        and attempt < policy.max_attempts
+        and waited + delay <= policy.max_total_wait
+    )
 
 
 def sleep_retry(delay: float) -> None:

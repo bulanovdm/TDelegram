@@ -232,8 +232,20 @@ each flag offers, and how the preview-then-`confirm=true` step works.
 ## Where secrets live
 
 Resolution order is explicit argument → environment → OS keychain → a `0600`
-file under the profile → an interactive prompt. Whatever is typed at a prompt is
+file → an interactive prompt. Whatever is typed at a prompt is
 saved to the keychain, so the prompt happens once.
+
+Storage is split by what the secret belongs to. Application credentials
+(`api_id`, `api_hash`) identify the app and are shared across profiles. The
+phone number, login email and database key belong to one account, so they are
+stored per profile — namespaced by the profile directory in the keychain, and
+in a `0600` file under that profile directory as the fallback — and two
+profiles on one machine cannot inherit or overwrite each other's. Environment
+variables (`TELEGRAM_PHONE`, `TELEGRAM_EMAIL`, `TELEGRAM_DB_KEY`) always win
+over either store. One migration path exists: a database key saved by an
+older version under the shared name is read only when this profile's database
+already exists on disk, and is copied to the per-profile entry once
+authorization succeeds with it.
 
 Login codes are the exception: single-use, never stored. A saved code would be
 replayed on the next login and fail as expired. The 2FA password is not saved

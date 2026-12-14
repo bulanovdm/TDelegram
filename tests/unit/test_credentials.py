@@ -338,7 +338,9 @@ def test_the_2fa_password_is_used_but_never_saved(
     from tdelegram.auth import ConsoleCredentialProvider
 
     monkeypatch.delenv("TELEGRAM_PASSWORD", raising=False)
-    monkeypatch.setattr(creds, "os_store_get", lambda service, account: None)
+    monkeypatch.setattr(
+        creds, "os_store_get", lambda s, account: "old" if account == "password" else None
+    )
     stored: list[str] = []
     monkeypatch.setattr(creds, "os_store_set", lambda s, a, v: stored.append(a) or True)
     monkeypatch.setattr(creds.sys.stdin, "isatty", lambda: True)
@@ -348,3 +350,142 @@ def test_the_2fa_password_is_used_but_never_saved(
     assert creds.file_get(tmp_path, "password") is None, "the password went to a file"
     # Other secrets are still remembered, so a re-run need not ask again.
     assert provider.get_phone() == "hunter2" and "phone" in stored
+
+
+# --- per-profile isolation ---------------------------------------------------
+
+
+def _fake_store(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    store: dict[str, str] = {}
+    monkeypatch.setattr(creds, "os_store_get", lambda s, a: store.get(a))
+    monkeypatch.setattr(creds, "os_store_set", lambda s, a, v: store.__setitem__(a, v) or True)
+    return store
+
+
+def test_phone_is_namespaced_by_profile_but_api_hash_is_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two profiles must not inherit or overwrite each other's phone number."""
+    from tdelegram.auth import ConsoleCredentialProvider
+
+    _fake_store(monkeypatch)
+    for name in ("TELEGRAM_PHONE", "TELEGRAM_API_HASH", "TELEGRAM_DB_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(creds.sys.stdin, "isatty", lambda: True)
+    answers = iter(["+111", "+222", "hash-a"])
+    prompt = lambda prompt, secret: next(answers)  # noqa: E731
+    work = ConsoleCredentialProvider(
+        tmp_path, prompt_fn=prompt, profile_dir=tmp_path / "profiles" / "work"
+    )
+    other = ConsoleCredentialProvider(
+        tmp_path, prompt_fn=prompt, profile_dir=tmp_path / "profiles" / "other"
+    )
+    assert work.get_phone() == "+111"
+    assert other.get_phone() == "+222"
+    assert work.get_phone() == "+111", "reading other must not overwrite work"
+    # Application credentials identify the app, and stay shared.
+    assert work.get_api_hash() == "hash-a"
+    assert other.get_api_hash() == "hash-a"
+
+
+def test_legacy_database_key_is_read_only_for_an_existing_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shared legacy key may open an existing DB, never seed a new one."""
+    from tdelegram.auth import ConsoleCredentialProvider
+
+    store = _fake_store(monkeypatch)
+    monkeypatch.delenv("TELEGRAM_DB_KEY", raising=False)
+    monkeypatch.setattr(creds.sys.stdin, "isatty", lambda: False)
+    profile = tmp_path / "profiles" / "work"
+    db_dir = profile / "tdlib"
+    store["database_key"] = "legacy-key"
+    fresh = ConsoleCredentialProvider(
+        tmp_path, prompt_fn=lambda t, s: "", profile_dir=profile, database_directory=db_dir
+    )
+    assert fresh.get_database_key() == "", "a new database must not inherit the legacy key"
+    db_dir.mkdir(parents=True)
+    (db_dir / ".DS_Store").touch()
+    assert fresh.get_database_key() == ""
+    (db_dir / "db.sqlite").write_text("x")
+    existing = ConsoleCredentialProvider(
+        tmp_path, prompt_fn=lambda t, s: "", profile_dir=profile, database_directory=db_dir
+    )
+    assert existing.get_database_key() == "legacy-key"
+    # Migration happens only once authorization succeeds with the key.
+    existing.migrate_legacy_credentials()
+    migrated = [a for a in store if a.endswith(":database_key")]
+    assert migrated and store[migrated[0]] == "legacy-key"
+
+
+def test_env_database_key_wins_and_is_never_migrated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tdelegram.auth import ConsoleCredentialProvider
+
+    store = _fake_store(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_DB_KEY", "from-env")
+    profile = tmp_path / "profiles" / "work"
+    db_dir = profile / "tdlib"
+    db_dir.mkdir(parents=True)
+    (db_dir / "db.sqlite").write_text("x")
+    store["database_key"] = "legacy-key"
+    provider = ConsoleCredentialProvider(
+        tmp_path, prompt_fn=lambda t, s: "", profile_dir=profile, database_directory=db_dir
+    )
+    assert provider.get_database_key() == "from-env"
+    provider.migrate_legacy_credentials()
+    assert not [a for a in store if a.endswith(":database_key")]
+
+
+def test_secret_files_are_owner_only_from_creation_under_any_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    old_umask = os.umask(0o000)
+    try:
+        creds.file_set(tmp_path, "api_hash", "s3cret")
+    finally:
+        os.umask(old_umask)
+    path = creds.file_secret_path(tmp_path, "api_hash")
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    # A pre-existing loose file is tightened, not trusted.
+    os.chmod(path, 0o644)
+    creds.file_set(tmp_path, "api_hash", "again")
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_sanitized_secret_names_do_not_collide(tmp_path: Path) -> None:
+    assert creds.file_secret_path(tmp_path, "a/b") != creds.file_secret_path(tmp_path, "a_b")
+
+
+def test_legacy_file_key_migrates_to_only_the_profile_with_a_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tdelegram.auth import NonInteractiveCredentialProvider
+
+    monkeypatch.delenv("TELEGRAM_DB_KEY", raising=False)
+    monkeypatch.setattr(creds, "os_store_get", lambda *args: None)
+    monkeypatch.setattr(creds, "os_store_set", lambda *args: False)
+    creds.file_set(tmp_path, "database_key", "old-key")
+
+    def provider(name: str) -> NonInteractiveCredentialProvider:
+        directory = tmp_path / "profiles" / name
+        return NonInteractiveCredentialProvider(
+            tmp_path, profile_dir=directory, database_directory=directory / "tdlib"
+        )
+
+    existing = tmp_path / "profiles" / "existing"
+    db = existing / "tdlib"
+    db.mkdir(parents=True)
+    (db / "td.binlog").touch()
+    login = provider("existing")
+    assert login.get_database_key() == "old-key"
+    assert not (existing / "secrets").exists()
+    assert provider("fresh").get_database_key() == ""
+    login.migrate_legacy_credentials()
+    creds.file_secret_path(tmp_path, "database_key").unlink()
+    assert provider("existing").get_database_key() == "old-key"
+    assert provider("fresh").get_database_key() == ""

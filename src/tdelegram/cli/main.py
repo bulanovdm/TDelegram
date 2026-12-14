@@ -186,7 +186,7 @@ app.add_typer(chat_app, name="chat")
 @handle_errors
 def chat_list(
     scope: str = typer.Option("main", help="main|archive|all"),
-    limit: int | None = typer.Option(None, help="Max chats"),
+    limit: int | None = typer.Option(None, min=1, help="Max chats"),
     unread: bool = typer.Option(False, "--unread", help="Only chats with unread messages"),
 ) -> None:
     from tdelegram.api import chats
@@ -217,7 +217,7 @@ def chat_resolve(chat: str = typer.Argument(...)) -> None:
 @handle_errors
 def chat_history(
     chat: str = typer.Option(..., "--chat"),
-    limit: int | None = typer.Option(5, "--limit"),
+    limit: int | None = typer.Option(5, "--limit", min=1),
     since: str | None = typer.Option(None, "--since"),
     until: str | None = typer.Option(None, "--until"),
     sender: int | None = typer.Option(None, "--sender"),
@@ -246,7 +246,7 @@ def chat_history(
 def chat_search(
     chat: str = typer.Option(..., "--chat"),
     query: str = typer.Option(..., "--query"),
-    limit: int = typer.Option(20, "--limit"),
+    limit: int = typer.Option(20, "--limit", min=1),
     sender: int | None = typer.Option(None, "--sender", help="Only this user's messages"),
 ) -> None:
     """Server-side search in one chat; records shaped like `chat history`."""
@@ -266,7 +266,7 @@ def chat_export(
     since: str | None = typer.Option(None, "--since", help="Go back no further than 7d, ISO..."),
     media: bool = typer.Option(False, "--media", help="Also save each message's file"),
     limit: int | None = typer.Option(
-        None, "--limit", help="Stop after this many messages; the next run carries on"
+        None, "--limit", min=1, help="Stop after this many messages; the next run carries on"
     ),
 ) -> None:
     """Export a chat to OUT/messages.jsonl, resumably; only what is missing is fetched.
@@ -304,17 +304,22 @@ def chat_leave(chat: str = typer.Argument(...)) -> None:
     from tdelegram.api import chats
 
     with session(_ctx()) as client:
+        # Frozen before the gate: perform re-runs the action after typed
+        # confirmation, and a re-resolved @username could name another chat.
+        chat_id = chats.resolve_id(client, chat)
         _emit(
             perform(
                 _ctx(),
-                lambda w, d: chats.leave(client, chat, allow_write=w, allow_destructive=d),
+                lambda w, d: chats.leave(
+                    client, chat_id, allow_write=w, allow_destructive=d
+                ),
             )
         )
 
 
 @chat_app.command("members", context_settings=REF_ARGS)
 @handle_errors
-def chat_members(chat: str = typer.Argument(...), limit: int = typer.Option(100)) -> None:
+def chat_members(chat: str = typer.Argument(...), limit: int = typer.Option(100, min=1)) -> None:
     from tdelegram.api import chats
 
     with session(_ctx()) as client:
@@ -324,9 +329,9 @@ def chat_members(chat: str = typer.Argument(...), limit: int = typer.Option(100)
 @app.command("inbox")
 @handle_errors
 def inbox(
-    chats: int = typer.Option(20, "--chats", help="At most this many unread chats"),
+    chats: int = typer.Option(20, "--chats", min=1, help="At most this many unread chats"),
     per_chat: int = typer.Option(
-        20, "--per-chat", help="At most this many messages from each; the newest are kept"
+        20, "--per-chat", min=1, help="At most this many messages from each; the newest are kept"
     ),
     scope: str = typer.Option("main", "--scope", help="main|archive|all"),
     include_muted: bool = typer.Option(
@@ -442,15 +447,16 @@ def msg_delete(
     TDLib deletes only locally unless told to revoke, and this used to leave
     that unset: in a private chat the other side kept every "deleted" message.
     """
-    from tdelegram.api import messages
+    from tdelegram.api import chats, messages
 
     with session(_ctx()) as client:
+        chat_id = chats.resolve_id(client, chat)
         _emit(
             perform(
                 _ctx(),
                 lambda w, d: messages.delete(
                     client,
-                    chat,
+                    chat_id,
                     list(message_ids),
                     revoke=not only_for_me,
                     allow_write=w,
@@ -466,7 +472,9 @@ def msg_delete_mine(
     chat: str = typer.Option(..., "--chat"),
     since: str | None = typer.Option(None, "--since", help="Only messages after: 30d, ISO..."),
     until: str | None = typer.Option(None, "--until", help="Only messages before this"),
-    limit: int | None = typer.Option(None, "--limit", help="At most this many, newest first"),
+    limit: int | None = typer.Option(
+        None, "--limit", min=1, help="At most this many, newest first"
+    ),
 ) -> None:
     """Delete your own messages in a chat, for everyone. Counts them first.
 
@@ -516,18 +524,28 @@ def msg_forward(
     from_chat: str = typer.Option(..., "--from"),
     to_chat: str = typer.Option(..., "--to"),
     message_ids: list[int] = typer.Option(..., "--id", help="Repeat for several messages"),
+    timeout: float = typer.Option(
+        30.0, "--timeout", min=0.1, help="Seconds to wait for delivery of all copies"
+    ),
 ) -> None:
     from tdelegram.api import messages
 
     with session(_ctx()) as client:
-        _emit(
-            perform(
-                _ctx(),
-                lambda w, d: messages.forward(
-                    client, from_chat, to_chat, list(message_ids), allow_write=w
-                ),
-            )
+        forwarded = perform(
+            _ctx(),
+            lambda w, d: messages.forward(
+                client, from_chat, to_chat, list(message_ids), allow_write=w, timeout=timeout
+            ),
         )
+        _emit(forwarded)
+        if isinstance(forwarded, dict) and forwarded.get("failures"):
+            # Some copies never landed: the run is a partial failure, and a
+            # caller checking only the exit code must see that.
+            warn(
+                f"{len(forwarded['failures'])} of {len(message_ids)} forwarded "
+                "message(s) were not delivered; see the failures in the record above."
+            )
+            raise SystemExit(1)
 
 
 @msg_app.command("react")
@@ -562,7 +580,7 @@ def msg_link(
 @handle_errors
 def msg_search(
     query: str = typer.Option(..., "--query"),
-    limit: int = typer.Option(20, "--limit"),
+    limit: int = typer.Option(20, "--limit", min=1),
     since: str | None = typer.Option(None, "--since"),
     until: str | None = typer.Option(None, "--until"),
 ) -> None:
@@ -749,13 +767,16 @@ app.add_typer(admin_app, name="admin")
 def admin_ban(
     chat: str = typer.Option(..., "--chat"), user: int = typer.Option(..., "--user")
 ) -> None:
-    from tdelegram.api import admin
+    from tdelegram.api import admin, chats
 
     with session(_ctx()) as client:
+        chat_id = chats.resolve_id(client, chat)
         _emit(
             perform(
                 _ctx(),
-                lambda w, d: admin.ban(client, chat, user, allow_write=w, allow_destructive=d),
+                lambda w, d: admin.ban(
+                    client, chat_id, user, allow_write=w, allow_destructive=d
+                ),
             )
         )
 
@@ -770,26 +791,43 @@ def admin_promote(
     ),
     title: str = typer.Option("", "--title", help="Custom title shown next to the admin"),
 ) -> None:
-    from tdelegram.api import admin
+    from tdelegram.api import admin, chats
 
     granted = list(rights) or list(admin.DEFAULT_RIGHTS)
     # Fail on a misspelled right before anything is previewed or sent.
     admin.administrator_rights(granted)
     with session(_ctx()) as client:
-        _emit(
-            perform(
-                _ctx(),
-                lambda w, d: admin.promote(
-                    client,
-                    chat,
-                    user,
-                    rights=granted,
-                    title=title,
-                    allow_write=w,
-                    allow_destructive=d,
-                ),
-            )
+        chat_obj = chats.resolve(client, chat)
+        chat_id = int(chat_obj["id"])
+        admin.check_member_title(chat_obj, title)
+        following = None
+        if title:
+            # The title is a second, write-tier call after the destructive
+            # promotion; the preview must show it, not just the promotion.
+            following = [
+                {
+                    "method": "setChatMemberTag",
+                    "params": {"chat_id": chat_id, "user_id": user, "tag": title},
+                }
+            ]
+        promoted = perform(
+            _ctx(),
+            lambda w, d: admin.promote(
+                client,
+                chat_id,
+                user,
+                rights=granted,
+                title=title,
+                allow_write=w,
+                allow_destructive=d,
+            ),
+            following=following,
         )
+        if isinstance(promoted, dict) and promoted.get("title_applied") is False:
+            warn(
+                f"Promoted, but the title was not applied: {promoted.get('title_error')}"
+            )
+        _emit(promoted)
 
 
 # -- topic / folder / draft ---------------------------------------------
@@ -1085,7 +1123,7 @@ def raw_call(
         raise SystemExit(2) from None
     params = {k: v for k, v in obj.items() if k != "@type"}
     try:
-        verdict = safety.verdict(method)
+        verdict = safety.verdict(method, obj)
     except RuntimeError as exc:
         warn(str(exc))
         raise SystemExit(2) from None

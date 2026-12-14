@@ -19,7 +19,7 @@ def emit(record: dict[str, Any], *, fmt: str = "jsonl", out: str | None = None) 
     else:
         payload = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
     if out:
-        with open(out, "a", encoding="utf-8") as handle:
+        with open(out, "w" if fmt == "json" else "a", encoding="utf-8") as handle:
             handle.write(payload + "\n")
     else:
         print(payload, flush=True)
@@ -28,9 +28,26 @@ def emit(record: dict[str, Any], *, fmt: str = "jsonl", out: str | None = None) 
 def emit_many(
     records: Iterable[dict[str, Any]], *, fmt: str = "jsonl", out: str | None = None
 ) -> None:
-    if fmt == "json" and out is None:
-        items = list(records)
-        print(json.dumps(items, ensure_ascii=False, indent=2), flush=True)
+    if fmt == "json":
+        # One JSON array, streamed: written incrementally (and flushed) so a
+        # long or unbounded stream emits live instead of buffering whole,
+        # and to a file truncated first -- appending pretty-printed objects
+        # produced neither JSON nor JSONL, just an unreadable file.
+        handle = open(out, "w", encoding="utf-8") if out else sys.stdout
+        try:
+            handle.write("[")
+            handle.flush()
+            first = True
+            for record in records:
+                handle.write("" if first else ",")
+                handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+                handle.flush()
+                first = False
+            handle.write("]\n")
+            handle.flush()
+        finally:
+            if out:
+                handle.close()
         return
     for record in records:
         emit(record, fmt=fmt, out=out)

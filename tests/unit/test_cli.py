@@ -242,6 +242,32 @@ def test_json_format_emits_one_array(cli: FakeTransport) -> None:
     assert json.loads(result.stdout)[0]["title"] == "Solo"
 
 
+def test_json_format_to_a_file_is_one_array(tmp_path: Any) -> None:
+    from tdelegram.cli.output import emit_many
+
+    out = tmp_path / "chats.json"
+    out.write_text("stale content that must not corrupt the array", encoding="utf-8")
+    emit_many([{"a": 1}, {"a": 2}, {"a": 3}], fmt="json", out=str(out))
+    assert json.loads(out.read_text(encoding="utf-8")) == [{"a": 1}, {"a": 2}, {"a": 3}]
+
+
+def test_json_format_streams_instead_of_buffering(tmp_path: Any) -> None:
+    from tdelegram.cli.output import emit_many
+
+    out = tmp_path / "stream.json"
+    seen_mid_stream: list[str] = []
+
+    def _records() -> Any:
+        yield {"n": 1}
+        # By the time the second record is pulled, the first is on disk.
+        seen_mid_stream.append(out.read_text(encoding="utf-8"))
+        yield {"n": 2}
+
+    emit_many(_records(), fmt="json", out=str(out))
+    assert seen_mid_stream == ['[{"n":1}']
+    assert json.loads(out.read_text(encoding="utf-8")) == [{"n": 1}, {"n": 2}]
+
+
 def test_bad_format_is_rejected() -> None:
     result = runner.invoke(cli_main.app, ["--format", "yaml", "version"])
     assert result.exit_code != 0
@@ -400,6 +426,13 @@ DELETE = ["msg", "delete", "--chat", "somechat", "--id", "5"]
 
 def _scripted_delete(cli: FakeTransport) -> None:
     cli.add_simple_response("searchPublicChat", {"@type": "chat", "id": 5})
+    cli.add_simple_response(
+        "getChat", {"@type": "chat", "id": 5, "type": {"@type": "chatTypePrivate"}}
+    )
+    cli.add_simple_response(
+        "getMessageProperties",
+        {"@type": "messageProperties", "can_be_deleted_only_for_self": True},
+    )
     cli.add_simple_response("deleteMessages", {"@type": "ok"})
 
 
@@ -622,6 +655,24 @@ def test_timeout_bounds_every_request(
     assert result.exit_code == 1
     assert "Timed out waiting for getMe" in result.stdout
     assert time.monotonic() - started < 10.0
+
+
+def test_make_client_releases_the_lock_when_construction_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """A library that will not load must not wedge the profile behind its lock."""
+    from tdelegram.config import SessionLock
+
+    def _boom(library: Any) -> Any:
+        raise RuntimeError("Could not load TDLib")
+
+    monkeypatch.setattr(cli_context, "discover_library", lambda: "libtdjson")
+    monkeypatch.setattr(cli_context, "TdJsonTransport", _boom)
+    with pytest.raises(RuntimeError, match="Could not load TDLib"):
+        cli_context.make_client(cli_main.Ctx(session_dir=str(tmp_path)))
+    lock = SessionLock(tmp_path)
+    lock.acquire()  # would raise if the failed construction still held it
+    lock.release()
 
 
 # --- read commands that were never exercised ------------------------------
@@ -901,7 +952,24 @@ def test_chat_references_are_resolved_before_the_call(
     cli: FakeTransport, method: str, argv: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cli.add_simple_response("searchPublicChat", {"@type": "chat", "id": -100123})
-    cli.add_simple_response(method, {"@type": "ok"})
+    if method == "forwardMessages":
+        # The CLI waits for delivery now: a bare ok is not a confirmation.
+        def _forward(request: dict[str, Any]) -> dict[str, Any]:
+            cli.add_update(
+                {
+                    "@type": "updateMessageSendSucceeded",
+                    "old_message_id": 77,
+                    "message": {"@type": "message", "id": 78, "chat_id": -100123},
+                }
+            )
+            return {
+                "@type": "messages",
+                "messages": [{"@type": "message", "id": 77, "chat_id": -100123}],
+            }
+
+        cli.add_response(lambda r: r.get("@type") == "forwardMessages", _forward)
+    else:
+        cli.add_simple_response(method, {"@type": "ok"})
     # Destructive commands also want their method name typed at a terminal;
     # writes never read it.
     monkeypatch.setattr(cli_context, "interactive", lambda: True)
@@ -1118,6 +1186,132 @@ def test_msg_delete_deletes_for_everyone_unless_told_otherwise(
     cli.sent.clear()
     result = runner.invoke(cli_main.app, [*argv, "--only-for-me"], input="deleteMessages\n")
     assert _request(cli, "deleteMessages")["revoke"] is False
+
+
+def test_msg_delete_only_for_me_is_refused_in_a_supergroup(
+    cli: FakeTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TDLib always revokes in supergroups, so --only-for-me would delete for everyone."""
+    supergroup = {
+        "@type": "chat",
+        "id": 5,
+        "type": {"@type": "chatTypeSupergroup", "supergroup_id": 9, "is_channel": False},
+    }
+    cli.add_simple_response("searchPublicChat", supergroup)
+    cli.add_simple_response("getChat", supergroup)
+    monkeypatch.setattr(cli_context, "interactive", lambda: True)
+    argv = ["--yes", *DELETE, "--only-for-me"]
+    result = runner.invoke(cli_main.app, argv, input="deleteMessages\n")
+    assert result.exit_code == 1
+    assert "deleteMessages" not in _sent(cli)
+    assert "always deleted for everyone" in result.stdout
+
+
+@pytest.mark.parametrize("bad_limit", ["0", "-1"])
+def test_delete_mine_rejects_a_nonpositive_limit(
+    cli: FakeTransport, bad_limit: str
+) -> None:
+    """Regression: --limit 0 selected one message and deleted it for everyone."""
+    _script_own_messages(cli, 3)
+    result = runner.invoke(
+        cli_main.app,
+        ["msg", "delete-mine", "--chat", "somechat", "--limit", bad_limit],
+    )
+    assert result.exit_code == 2
+    assert "deleteMessages" not in _sent(cli)
+    assert "searchChatMessages" not in _sent(cli)
+
+
+def test_leave_targets_the_previewed_chat_not_a_reresolved_one(
+    cli: FakeTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: perform re-resolved @username after typed confirmation."""
+    seen: list[int] = []
+
+    def _resolve(request: dict[str, Any]) -> dict[str, Any]:
+        seen.append(1)
+        return {"@type": "chat", "id": 111 if len(seen) == 1 else 222}
+
+    cli.add_response(lambda r: r.get("@type") == "searchPublicChat", _resolve)
+    monkeypatch.setattr(cli_context, "interactive", lambda: True)
+    result = runner.invoke(
+        cli_main.app, ["--yes", "chat", "leave", "somechat"], input="leaveChat\n"
+    )
+    assert result.exit_code == 0
+    request = _request(cli, "leaveChat")
+    assert request["chat_id"] == 111
+    assert len(seen) == 1, "the username was resolved once, before the gate"
+
+
+def test_promote_preview_shows_the_title_call_too(cli: FakeTransport) -> None:
+    cli.add_simple_response(
+        "searchPublicChat",
+        {"@type": "chat", "id": -100123,
+         "type": {"@type": "chatTypeSupergroup", "supergroup_id": 9, "is_channel": False}},
+    )
+    argv = ["admin", "promote", "--chat", "somechat", "--user", "2", "--title", "Mod"]
+    result = runner.invoke(cli_main.app, argv)
+    assert result.exit_code == 2
+    assert "setChatMemberTag" in result.stderr
+    assert '"tag": "Mod"' in result.stderr
+
+
+def test_a_raw_paid_send_needs_the_typed_name_too(
+    cli: FakeTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = json.dumps(
+        {
+            "@type": "sendMessage",
+            "chat_id": 5,
+            "options": {"@type": "messageSendOptions", "paid_message_star_count": 5},
+            "input_message_content": {
+                "@type": "inputMessageText",
+                "text": {"@type": "formattedText", "text": "hi", "entities": []},
+            },
+        }
+    )
+    monkeypatch.setattr(cli_context, "interactive", lambda: False)
+    result = runner.invoke(cli_main.app, ["--yes", "call", "--request", request])
+    assert result.exit_code == 2
+    assert "sendMessage" not in _sent(cli)
+
+
+def test_forward_exits_nonzero_when_a_copy_is_not_delivered(cli: FakeTransport) -> None:
+    cli.add_simple_response("getChat", {"@type": "chat", "id": 2})
+
+    def _answer(request: dict[str, Any]) -> dict[str, Any]:
+        cli.add_update(
+            {
+                "@type": "updateMessageSendSucceeded",
+                "old_message_id": 49,
+                "message": {"@type": "message", "id": 60, "chat_id": 2},
+            }
+        )
+        cli.add_update(
+            {
+                "@type": "updateMessageSendFailed",
+                "old_message_id": 50,
+                "message": {"@type": "message", "id": 50, "chat_id": 2},
+                "error": {"@type": "error", "code": 403, "message": "CHAT_WRITE_FORBIDDEN"},
+            }
+        )
+        return {
+            "@type": "messages",
+            "messages": [
+                {"@type": "message", "id": 49, "chat_id": 2},
+                {"@type": "message", "id": 50, "chat_id": 2},
+            ],
+        }
+
+    cli.add_response(lambda r: r.get("@type") == "forwardMessages", _answer)
+    result = runner.invoke(
+        cli_main.app,
+        ["--yes", "msg", "forward", "--from", "2", "--to", "2", "--id", "5", "--id", "6"],
+    )
+    assert result.exit_code == 1
+    record = _lines(result)[0]
+    assert [m["id"] for m in record["messages"]] == [60]
+    assert record["failures"][0]["old_message_id"] == 50
 
 
 def test_promote_grants_the_rights_asked_for(
@@ -1447,8 +1641,12 @@ def _script_own_messages(cli: FakeTransport, count: int, *, others: int = 0) -> 
 
     def _page(r: dict[str, Any]) -> dict[str, Any]:
         start = r["from_message_id"]
-        page = [m for m in found if start == 0 or m["id"] < start][:100]
-        return {"@type": "foundChatMessages", "messages": page, "next_from_message_id": 0}
+        remaining = [m for m in found if start == 0 or m["id"] < start]
+        page = remaining[:100]
+        # next_from_message_id 0 means "no more results" to TDLib, so a page
+        # that is not the last one must hand back a real cursor.
+        nxt = page[-1]["id"] if page and len(remaining) > len(page) else 0
+        return {"@type": "foundChatMessages", "messages": page, "next_from_message_id": nxt}
 
     cli.add_response(lambda r: r.get("@type") == "searchChatMessages", _page)
 
@@ -1991,6 +2189,24 @@ def test_unread_chats_are_found_past_the_first_thousand(cli: FakeTransport) -> N
     assert limits == [1000, 2000, 4000], "a longer prefix each time, until TDLib runs out"
 
 
+def test_chat_list_is_not_capped_at_a_thousand(cli: FakeTransport) -> None:
+    """The non-unread path used to stop at one getChats of at most 1000."""
+    ids = list(range(1, 2501))
+    cli.add_response(
+        lambda r: r.get("@type") == "getChats",
+        lambda r: {"@type": "chats", "chat_ids": ids[: r["limit"]]},
+    )
+    cli.add_response(
+        lambda r: r.get("@type") == "getChat",
+        lambda r: {"@type": "chat", "id": r["chat_id"], "title": f"c{r['chat_id']}"},
+    )
+    result = runner.invoke(cli_main.app, ["chat", "list", "--limit", "1500"])
+    assert result.exit_code == 0
+    assert len(_lines(result)) == 1500
+    limits = [req["limit"] for _, req in cli.sent if req.get("@type") == "getChats"]
+    assert limits[:2] == [1000, 2000]
+
+
 def test_until_a_date_includes_that_whole_day(cli: FakeTransport) -> None:
     afternoon = 1_788_274_800  # 2026-09-01T15:00:00Z
     said = [{**_message_in(5, 2, "that afternoon"), "date": afternoon}]
@@ -2206,3 +2422,24 @@ def test_the_warning_comes_before_the_preview(cli: FakeTransport) -> None:
     assert result.exit_code == 2
     assert "still pending" in result.stderr
     assert "sendMessage" not in _sent(cli)
+
+
+def test_cli_paid_string_amount_needs_typed_confirmation(cli, monkeypatch) -> None:
+    monkeypatch.setattr(cli_context, "interactive", lambda: False)
+    request = {
+        "@type": "sendMessage",
+        "chat_id": 42,
+        "options": {"@type": "messageSendOptions", "paid_message_star_count": "25"},
+    }
+    result = runner.invoke(cli_main.app, ["--yes", "call", "--request", json.dumps(request)])
+    assert result.exit_code == 2 and "destructive" in result.stderr
+    assert "sendMessage" not in _sent(cli)
+
+
+def test_json_single_record_replaces_the_previous_document(tmp_path) -> None:
+    from tdelegram.cli.output import emit
+
+    path = tmp_path / "answer.json"
+    emit({"n": 1}, out=str(path), fmt="json")
+    emit({"n": 2}, out=str(path), fmt="json")
+    assert json.loads(path.read_text()) == {"n": 2}

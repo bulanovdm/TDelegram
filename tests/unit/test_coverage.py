@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 
 def _client_with(**rules: Any):
     from tdelegram.client import TelegramClient
@@ -44,11 +46,26 @@ def test_errors_mapping() -> None:
     assert parse_retry_after("retry after 7") == 7
     assert parse_retry_after("please wait 9 seconds") == 9
     assert parse_retry_after("no hint") == 0
+    # Underscore forms and fractional waits parse instead of reading as zero.
+    assert parse_retry_after("FLOOD_WAIT_27") == 27
+    assert parse_retry_after("SLOWMODE_WAIT_12") == 12
+    assert parse_retry_after("retry_after 9") == 9
+    assert parse_retry_after("wait 2.5") == 3
     policy = RetryPolicy()
     assert should_retry_read(FloodWait(429, "flood", "m", 1), 0, policy)
     assert not should_retry_read(FloodWait(429, "flood", "m", 1), 99, policy)
     assert not should_retry_read(TelegramError(500, "x"), 0, policy)
     assert policy.delay_for(0, 5) == 5.0
+    # Cumulative budget: a hint that does not fit what is left is not slept through.
+    assert should_retry_read(FloodWait(429, "f", "m", 27), 0, policy, waited=0.0, delay=27.0)
+    assert not should_retry_read(FloodWait(429, "f", "m", 27), 0, policy, waited=40.0, delay=27.0)
+    # 406: the code survives, the server's message never does.
+    err406 = from_td_error(
+        {"code": 406, "message": "FLOOD_WAIT retry after 3 secret internals"}, "getMe"
+    )
+    assert err406.code == 406 and err406.message == ""
+    assert "secret internals" not in str(err406)
+    assert not isinstance(err406, FloodWait)
     from tdelegram.errors import sleep_retry
 
     sleep_retry(0.0)
@@ -108,7 +125,10 @@ def test_credentials_chain(tmp_path: Path, monkeypatch: Any) -> None:
     monkeypatch.setattr("builtins.input", lambda p: (_ for _ in ()).throw(EOFError))
     with pytest.raises(RuntimeError):
         creds.default_prompt("p:", False)
-    assert creds.file_secret_path(tmp_path, "a/b").name == "a_b.secret"
+    assert creds.file_secret_path(tmp_path, "a/b").name.startswith("a_b-")
+    assert creds.file_secret_path(tmp_path, "a/b").name != creds.file_secret_path(
+        tmp_path, "a_b"
+    ).name
     assert creds.file_get(tmp_path, "missing") is None
     # os store getters return None gracefully on unknown platform
     monkeypatch.setattr(creds.sys, "platform", "plan9")
@@ -134,6 +154,7 @@ def test_config_discovery(tmp_path: Path, monkeypatch: Any) -> None:
         raise AssertionError("should raise")
     except RuntimeError as exc:
         assert "Could not find libtdjson" in str(exc)
+    monkeypatch.delenv("TDELEGRAM_HOME", raising=False)
     assert config.default_base_dir().name == ".tdelegram"
     cfg = config.ClientConfig(api_id=1, api_hash="h", profile="p", base_dir=tmp_path)
     assert cfg.session_dir == tmp_path / "profiles" / "p"
@@ -261,8 +282,10 @@ def test_client_extras() -> None:
         sub.unsubscribe()
         sub.unsubscribe()
         assert client.dropped_updates() >= 0
-        # send_request low-level
-        assert client.send_request({"@type": "getMe"})["@type"] == "ok"
+        # send_request is the ungated path, restricted to the auth handshake.
+        assert client.send_request({"@type": "getAuthorizationState"})["@type"] == "ok"
+        with pytest.raises(ValueError, match="authentication handshake"):
+            client.send_request({"@type": "getMe"})
         # context manager + double close
         with client as c:
             assert c is client
@@ -386,19 +409,26 @@ def test_entities_extras() -> None:
         def execute(self, request: str) -> str | None:
             return None
 
-    assert parse_entities(NoneExec(), "hi", "markdown")["text"] == "hi"
+    # A failed parse raises before anything is sent, instead of quietly
+    # sending the markup source as a plain message.
+    from tdelegram.errors import TelegramError
+
+    with pytest.raises(TelegramError):
+        parse_entities(NoneExec(), "hi", "markdown")
 
     class BadExec(FakeTransport):
         def execute(self, request: str) -> str | None:
             return "[[["
 
-    assert parse_entities(BadExec(), "hi", "markdown")["text"] == "hi"
+    with pytest.raises(TelegramError):
+        parse_entities(BadExec(), "hi", "markdown")
 
     class ErrExec(FakeTransport):
         def execute(self, request: str) -> str | None:
             return json.dumps({"@type": "error", "code": 400, "message": "bad"})
 
-    assert parse_entities(ErrExec(), "hi", "html")["text"] == "hi"
+    with pytest.raises(TelegramError):
+        parse_entities(ErrExec(), "hi", "html")
     assert render_entities({"text": "hi", "entities": []}) == "hi"
     formatted: dict[str, Any] = {
         "text": "hello world",
@@ -569,7 +599,10 @@ def test_api_messages() -> None:
             messages.delete(client, "1", [5], allow_write=True, allow_destructive=True)["@type"]
             == "ok"
         )
-        assert messages.forward(client, "1", "1", [5], allow_write=True)["@type"] == "messages"
+        assert (
+            messages.forward(client, "1", "1", [5], allow_write=True, wait=False)["@type"]
+            == "messages"
+        )
         assert messages.pin(client, "1", 5, allow_write=True)["@type"] == "ok"
         assert messages.unpin(client, "1", 5, allow_write=True)["@type"] == "ok"
         # Without an id it unpins everything, which is destructive.
@@ -1044,3 +1077,127 @@ def test_iter_topics_emits_each_topic_once() -> None:
         client.close()
         reset_loops()
     assert got == [1, 2], f"each topic must appear once, got {got}"
+
+
+def test_endpoint_limits_are_validated_before_any_send() -> None:
+    """Out-of-range limits fail locally instead of as opaque TDLib 400s."""
+    from tdelegram.api import polls, reactions, search, secret, stories, topics
+
+    client, transport = _client_with(getChat={"@type": "chat", "id": 5})
+    try:
+        for call in (
+            lambda: reactions.added_reactions(client, "5", 9, limit=0),
+            lambda: reactions.added_reactions(client, "5", 9, limit=101),
+            lambda: polls.poll_voters(client, "5", 9, 0, limit=51),
+            lambda: polls.poll_voters(client, "5", 9, 0, offset=-1),
+            lambda: topics.list_topics(client, "5", limit=101),
+            lambda: secret.search_secret(client, "5", "q", limit=0),
+            lambda: search.search_messages(client, "q", limit=101),
+            lambda: stories.list_archived_stories(client, "5", limit=0),
+        ):
+            with pytest.raises(ValueError, match="limit|offset"):
+                call()
+        assert transport.sent == [], "a rejected limit must not reach TDLib"
+    finally:
+        client.close()
+
+
+def test_added_reactions_sends_a_valid_limit_and_cursor() -> None:
+    from tdelegram.api import reactions
+
+    client, transport = _client_with(
+        getChat={"@type": "chat", "id": 5},
+        getMessageAddedReactions={"@type": "addedReactions", "reactions": [], "next_offset": "n2"},
+    )
+    try:
+        result = reactions.added_reactions(client, "5", 9, offset="cur")
+        request = transport.sent[-1][1]
+        assert request["limit"] == 100 and request["offset"] == "cur"
+        assert result["next_offset"] == "n2"
+    finally:
+        client.close()
+
+
+def test_set_profile_preserves_the_omitted_name_part() -> None:
+    from tdelegram.api import account
+
+    client, transport = _client_with(
+        getMe={"@type": "user", "id": 7, "first_name": "Ada", "last_name": "Lovelace"},
+        setName={"@type": "ok"},
+    )
+    try:
+        account.set_profile(client, first_name="Augusta", allow_write=True)
+        request = [r for _, r in transport.sent if r.get("@type") == "setName"][0]
+        assert request["first_name"] == "Augusta" and request["last_name"] == "Lovelace"
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("ref", ["5", 5])
+def test_set_notification_mute_preserves_other_settings(ref: str | int) -> None:
+    from tdelegram.api import chats
+
+    settings = {
+        "@type": "chatNotificationSettings",
+        "use_default_mute_for": True,
+        "mute_for": 0,
+        "use_default_sound": False,
+        "sound_id": 4242,
+        "use_default_show_preview": True,
+        "show_preview": True,
+    }
+    client, transport = _client_with(
+        getChat={"@type": "chat", "id": 5, "notification_settings": settings},
+        setChatNotificationSettings={"@type": "ok"},
+    )
+    try:
+        chats.set_notification_mute(client, ref, muted=True, allow_write=True)
+        request = next(
+            r for _, r in transport.sent if r.get("@type") == "setChatNotificationSettings"
+        )
+        sent_settings = request["notification_settings"]
+        assert sent_settings["mute_for"] > 0 and sent_settings["use_default_mute_for"] is False
+        assert sent_settings["sound_id"] == 4242
+        assert sent_settings["use_default_sound"] is False
+        assert sent_settings["show_preview"] is True
+    finally:
+        client.close()
+
+
+def test_set_profile_validates_name_lengths() -> None:
+    from tdelegram.api import account
+
+    client, transport = _client_with(
+        getMe={"@type": "user", "id": 7, "first_name": "Ada", "last_name": "Lovelace"}
+    )
+    try:
+        with pytest.raises(ValueError, match="first_name"):
+            account.set_profile(client, first_name="", allow_write=True)
+        with pytest.raises(ValueError, match="last_name"):
+            account.set_profile(client, first_name="Ada", last_name="x" * 65, allow_write=True)
+        assert not [r for _, r in transport.sent if r.get("@type") == "setName"]
+    finally:
+        client.close()
+
+
+def test_promote_reports_a_title_that_failed_after_promotion() -> None:
+    from tdelegram.api import admin
+
+    client, transport = _client_with(
+        getChat={
+            "@type": "chat",
+            "id": -1005,
+            "type": {"@type": "chatTypeSupergroup", "supergroup_id": 5, "is_channel": False},
+        },
+        setChatMemberStatus={"@type": "ok"},
+        setChatMemberTag={"@type": "error", "code": 400, "message": "TAG_INVALID"},
+    )
+    try:
+        result = admin.promote(
+            client, "-1005", 2, title="Mod", allow_write=True, allow_destructive=True
+        )
+        assert result["title_applied"] is False
+        assert "TAG_INVALID" in result["title_error"]
+        assert result["promotion"]["@type"] == "ok"
+    finally:
+        client.close()

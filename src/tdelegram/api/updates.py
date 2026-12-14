@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import re
 import time
 from collections.abc import Iterator
@@ -10,6 +11,57 @@ from typing import Any
 from tdelegram import normalize
 from tdelegram.client import TelegramClient
 from tdelegram.errors import TelegramError
+
+
+class MessageWatch:
+    """New-message updates on their own subscription, from the moment it opens.
+
+    The client's shared update queue has one reader at a time, and anything
+    buffered in it dates from before this watch existed. A watch subscribes
+    first -- before filters are resolved or chats opened -- so arrivals
+    during that setup are captured on its own queue instead of racing the
+    shared one, and a backlog update delivered late cannot masquerade as new.
+    """
+
+    def __init__(self, client: TelegramClient) -> None:
+        self._events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._seen: set[tuple[Any, Any]] = set()
+        self._subscription = client.on_update(self._offer)
+
+    def _offer(self, event: dict[str, Any]) -> None:
+        if event.get("@type") != "updateNewMessage":
+            return
+        message = event.get("message") or {}
+        key = (message.get("chat_id"), message.get("id"))
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self._events.put(event)
+
+    def seed_from_shared_queue(self, client: TelegramClient) -> None:
+        """Offer whatever the shared queue already holds (dispatched before
+        this subscription existed) without duplicating live arrivals, which
+        the handler has already offered from the same dispatch."""
+        while True:
+            event = client.next_update(timeout=0)
+            if event is None:
+                return
+            self._offer(event)
+
+    def next(self, timeout: float) -> dict[str, Any] | None:
+        try:
+            return self._events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        self._subscription.unsubscribe()
+
+    def __enter__(self) -> MessageWatch:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 def follow(client: TelegramClient, *, timeout: float = 3600.0) -> Iterator[dict[str, Any]]:
@@ -41,6 +93,7 @@ def watch_messages(
     include_outgoing: bool = False,
     timeout: float | None = None,
     count: int | None = None,
+    watch: MessageWatch | None = None,
 ) -> Iterator[dict[str, Any]]:
     """New messages as they arrive, as records, filtered.
 
@@ -53,6 +106,11 @@ def watch_messages(
     update of a supergroup or channel only while the chat is open, so an alert
     on a busy channel could otherwise arrive late or not at all. Opening marks
     nothing read -- only viewMessages does.
+
+    Arrival capture runs on a MessageWatch subscribed before any chat is
+    opened (pass one in to subscribe even earlier -- before resolving the
+    filters -- or one is opened here), so arrivals during setup are kept
+    on its own queue rather than racing the client's shared one.
     """
     from tdelegram.api.users import SenderNames
 
@@ -63,6 +121,14 @@ def watch_messages(
     deadline = None if timeout is None else time.monotonic() + timeout
     opened: list[int] = []
     matched = 0
+    own_watch = watch is None
+    if own_watch:
+        # A watch opened here (the CLI's) is the consumer the shared queue
+        # backlog was waiting for, so seed from it; a passed-in watch was
+        # subscribed before its caller's setup and takes nothing from there.
+        watch = MessageWatch(client)
+        watch.seed_from_shared_queue(client)
+    assert watch is not None
     try:
         # Opened inside the try and recorded only once open, so if one fails
         # to open, the ones opened before it are still closed.
@@ -70,8 +136,8 @@ def watch_messages(
             client.call("openChat", {"chat_id": watched})
             opened.append(watched)
         while deadline is None or time.monotonic() < deadline:
-            event = client.next_update(timeout=0.5)
-            if event is None or event.get("@type") != "updateNewMessage":
+            event = watch.next(timeout=0.5)
+            if event is None:
                 continue
             message = event.get("message") or {}
             chat_id = message.get("chat_id")
@@ -104,3 +170,5 @@ def watch_messages(
                 client.call("closeChat", {"chat_id": watched})
             except TelegramError:
                 pass
+        if own_watch:
+            watch.close()

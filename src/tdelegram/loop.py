@@ -18,6 +18,7 @@ import queue
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -29,6 +30,10 @@ from tdelegram.transport import Transport
 UpdateHandler = Callable[[dict[str, Any]], None]
 
 SUBSCRIBER_QUEUE_SIZE = 1000
+# Timed-out @extras whose late replies must be dropped. Bounded FIFO: a reply
+# that never comes (or comes after eviction) cannot be parked forever --
+# the set used to grow by one entry per timeout for the life of the process.
+MAX_ABANDONED = 1024
 
 
 class _Subscriber:
@@ -63,19 +68,27 @@ class DispatchLoop:
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
         self._pending: dict[str, Future[dict[str, Any]]] = {}
-        self._abandoned: set[str] = set()
+        self._abandoned: OrderedDict[str, float] = OrderedDict()
         self._subscribers: dict[int, _Subscriber] = {}
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._running = False
+        self._key: object = None
 
     def start(self) -> None:
         with self._lock:
-            if self._running:
-                return
             self._running = True
+            if self._thread is not None:
+                # The last client closed while receive was blocked. Reuse
+                # that reader until it has actually left the receive loop.
+                return
             self._thread = threading.Thread(target=self._run, daemon=True, name="tdelegram-loop")
-            self._thread.start()
+            try:
+                self._thread.start()
+            except BaseException:
+                self._thread = None
+                self._running = False
+                raise
 
     def stop(self) -> None:
         with self._lock:
@@ -89,19 +102,37 @@ class DispatchLoop:
                 self._subscribers[client_id] = sub
             return sub
 
+    def remove_client(self, client_id: int) -> None:
+        """Unregister a closed client; stop and evict the loop when it empties.
+
+        Without this the subscriber (and through its handlers the closed
+        TelegramClient) was retained for the life of the process, and a
+        stopped loop stayed registered, so a later client on the same
+        transport silently reused a dead reader.
+        """
+        with self._lock:
+            self._subscribers.pop(client_id, None)
+            if not self._subscribers:
+                self._running = False
+
     def call(
         self, client_id: int, request: dict[str, Any], timeout: float = 30.0
     ) -> dict[str, Any]:
-        self.start()
-        self.ensure_client(client_id)
         extra = uuid.uuid4().hex
         payload = dict(request)
         payload["@extra"] = extra
+        data = json.dumps(payload, separators=(",", ":"))
         future: Future[dict[str, Any]] = Future()
         with self._lock:
+            if client_id not in self._subscribers:
+                raise RuntimeError("The Telegram client has closed.")
             self._pending[extra] = future
-        data = json.dumps(payload, separators=(",", ":"))
-        self._transport.send(client_id, data)
+        try:
+            self._transport.send(client_id, data)
+        except BaseException:
+            with self._lock:
+                self._pending.pop(extra, None)
+            raise
         try:
             return future.result(timeout=timeout)
         # Future.result raises concurrent.futures.TimeoutError, which only
@@ -110,15 +141,23 @@ class DispatchLoop:
         except FuturesTimeoutError as exc:
             with self._lock:
                 self._pending.pop(extra, None)
-                self._abandoned.add(extra)
+                self._abandoned[extra] = time.monotonic()
+                while len(self._abandoned) > MAX_ABANDONED:
+                    self._abandoned.popitem(last=False)
             raise TelegramTimeoutError(
                 f"Timed out waiting for {request.get('@type', 'request')}."
             ) from exc
 
     def _run(self) -> None:
         while True:
-            with self._lock:
+            # Retire only between receives, atomically with registration.
+            # Removing the loop on close could race a second td_receive
+            # against the first, which aborts the process in libtdjson.
+            with _loops_lock, self._lock:
                 if not self._running:
+                    self._thread = None
+                    if _loops.get(self._key) is self:
+                        _loops.pop(self._key)
                     return
             try:
                 raw = self._transport.receive(1.0)
@@ -140,7 +179,7 @@ class DispatchLoop:
         if isinstance(extra, str) and extra:
             with self._lock:
                 if extra in self._abandoned:
-                    self._abandoned.discard(extra)
+                    self._abandoned.pop(extra, None)
                     return
                 future = self._pending.pop(extra, None)
             if future is not None and not future.done():
@@ -161,7 +200,7 @@ class DispatchLoop:
 
 
 _loops: dict[object, DispatchLoop] = {}
-_loops_lock = threading.Lock()
+_loops_lock = threading.RLock()
 
 
 def loop_for(transport: Transport) -> DispatchLoop:
@@ -172,8 +211,23 @@ def loop_for(transport: Transport) -> DispatchLoop:
         loop = _loops.get(key)
         if loop is None:
             loop = DispatchLoop(transport)
+            loop._key = key
             _loops[key] = loop
         return loop
+
+
+def register_client(transport: Transport) -> tuple[DispatchLoop, int, _Subscriber]:
+    """Reserve a subscriber before the reader can retire or route an update."""
+    client_id = transport.create_client_id()
+    with _loops_lock:
+        loop = loop_for(transport)
+        subscriber = loop.ensure_client(client_id)
+        try:
+            loop.start()
+        except BaseException:
+            loop.remove_client(client_id)
+            raise
+        return loop, client_id, subscriber
 
 
 def reset_loops() -> None:

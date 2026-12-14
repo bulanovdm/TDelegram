@@ -108,8 +108,12 @@ def suggest(name: str, *, limit: int = 10) -> list[str]:
     return list(dict.fromkeys([*close, *containing]))[:limit]
 
 
-def explain(name: str) -> dict[str, Any]:
+def explain(name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     """`describe()` plus, for a function, the gate's verdict and the reason for it.
+
+    `params`, when given, is the exact request being considered, so a write
+    that spends (`paid_message_star_count > 0`) reports the destructive
+    verdict the gate will apply to it rather than the method's base verdict.
 
     Raises ValueError, naming the closest matches, when the schema does not know
     `name`. `tdelegram describe` and the MCP `tdelegram_describe` tool share it.
@@ -122,8 +126,8 @@ def explain(name: str) -> dict[str, Any]:
         hint = f" Did you mean: {', '.join(close)}?" if close else ""
         raise ValueError(f"{name!r} is not in the TDLib schema.{hint}")
     if entry["kind"] == "function":
-        entry["verdict"] = safety.verdict(name)
-        entry["reason"] = safety.reason(name)
+        entry["verdict"] = safety.verdict(name, params)
+        entry["reason"] = safety.reason(name, params)
     return entry
 
 

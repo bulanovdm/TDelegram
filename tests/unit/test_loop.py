@@ -113,6 +113,89 @@ def test_one_reader_thread_per_receive_domain() -> None:
         reset_loops()
 
 
+def test_close_unregisters_the_client_and_evicts_the_empty_loop() -> None:
+    from tdelegram.loop import reset_loops
+
+    reset_loops()
+    transport = FakeTransport()
+    client = TelegramClient(transport)
+    loop = loop_for(transport)
+    client_id = client.client_id
+    client.close()
+    assert client_id not in loop._subscribers
+    thread = loop._thread
+    if thread is not None:
+        thread.join(timeout=2)
+    assert loop_for(transport) is not loop, "an emptied loop must not be reused"
+    reset_loops()
+
+
+def test_closing_one_client_leaves_a_sharing_loop_running() -> None:
+    from tdelegram.loop import reset_loops
+
+    class LibraryBacked(FakeTransport):
+        def receive_domain(self) -> str:
+            return "tdjson:shared-close"
+
+    reset_loops()
+    transport = LibraryBacked()
+    transport.add_simple_response("getMe", {"@type": "user", "id": 1})
+    first, second = TelegramClient(transport), TelegramClient(transport)
+    try:
+        first.close()
+        assert second.call("getMe", {})["@type"] == "user"
+    finally:
+        second.close()
+        reset_loops()
+
+
+def test_abandoned_responses_are_bounded() -> None:
+    """Timeouts that TDLib never answers must not park extras forever."""
+    import pytest
+
+    import tdelegram.loop as loop_module
+    from tdelegram.loop import abandoned_count, loop_for, reset_loops
+
+    class Silent(FakeTransport):
+        def send(self, client_id: int, request: str) -> None:
+            pass
+
+    reset_loops()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(loop_module, "MAX_ABANDONED", 8)
+    transport = Silent()
+    client = TelegramClient(transport, default_timeout=0.01)
+    try:
+        for _ in range(14):
+            try:
+                client.call("getMe", {})
+            except Exception:
+                pass
+        assert abandoned_count(loop_for(transport)) <= 8
+    finally:
+        monkey.undo()
+        client.close()
+        reset_loops()
+
+
+def test_tdjson_domain_ignores_path_spelling() -> None:
+    from tdelegram.transport import TdJsonTransport
+
+    def _transport(path: str) -> TdJsonTransport:
+        transport = object.__new__(TdJsonTransport)
+        transport._library_path = path
+        transport._lib = type("L", (), {"_lib": type("C", (), {"_handle": 4242})()})()
+        return transport
+
+    assert _transport("/x/../x/libtdjson.so").receive_domain() == _transport(
+        "/x/libtdjson.so"
+    ).receive_domain()
+    assert _transport("/x/libtdjson.so").receive_domain() == _transport(
+        "libtdjson.so"
+    ).receive_domain()
+    assert _transport("libtdjson.dylib").receive_domain() == "tdjson:handle:4242"
+
+
 def test_a_shared_loop_serves_several_clients() -> None:
     """Sharing a loop must not merge the clients' update streams."""
     from tdelegram.client import TelegramClient
@@ -134,3 +217,50 @@ def test_a_shared_loop_serves_several_clients() -> None:
         assert first.next_update(timeout=0.2) is None, "updates leaked across clients"
     finally:
         reset_loops()
+
+
+def test_reopen_during_receive_keeps_the_single_reader() -> None:
+    import threading
+
+    class WaitingTransport(FakeTransport):
+        receiving = threading.Event()
+        resume = threading.Event()
+
+        def receive(self, timeout: float) -> str | None:
+            if self.receiving.is_set():
+                self.resume.wait(timeout=2)
+            result = super().receive(timeout)
+            if result and "authorizationStateClosed" in result:
+                self.receiving.set()
+            return result
+
+    transport = WaitingTransport()
+    first = TelegramClient(transport)
+    first.close()
+    assert transport.receiving.wait(1)
+    second = TelegramClient(transport)
+    transport.resume.set()
+    try:
+        assert second.call("getMe", timeout=2)["@type"] == "ok"
+    finally:
+        second.close()
+
+
+def test_serialization_and_send_errors_leave_no_pending_calls() -> None:
+    import pytest
+
+    class Failing(FakeTransport):
+        def send(self, client_id: int, request: str) -> None:
+            if "getMe" in request:
+                raise RuntimeError("send failed")
+            super().send(client_id, request)
+
+    transport = Failing()
+    with TelegramClient(transport) as client:
+        with pytest.raises(TypeError):
+            client.call("getMe", {"bad": object()})
+        with pytest.raises(RuntimeError, match="send failed"):
+            client.call("getMe")
+        assert pending_count(loop_for(transport)) == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        client.call("getMe")

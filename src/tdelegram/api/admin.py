@@ -76,9 +76,40 @@ def set_member_status(
     )
 
 
+def check_member_title(chat: dict[str, Any], title: str) -> None:
+    """Refuse a member title TDLib would reject, before anything changes.
+
+    setChatMemberTag takes 0-16 characters without emoji, for basic groups
+    and supergroups only. Without this check the (destructive) promotion
+    went through and the title call then failed on its own -- leaving a
+    promoted admin the caller was told had failed entirely. A chat object
+    with no type at all (a test double) carries no evidence either way and
+    is not refused on type grounds.
+    """
+    if not title:
+        return
+    if len(title) > 16:
+        raise ValueError(f"An administrator title is at most 16 characters, got {len(title)}.")
+    import unicodedata
+
+    for ch in title:
+        if (
+            unicodedata.category(ch) == "So"
+            or 0x1F000 <= ord(ch) <= 0x1FAFF
+            or 0x2600 <= ord(ch) <= 0x27BF
+            or ord(ch) in (0xFE0F, 0x200D)
+        ):
+            raise ValueError("An administrator title cannot contain emoji.")
+    chat_type = (chat.get("type") or {}).get("@type")
+    if chat_type == "chatTypeSupergroup" and (chat.get("type") or {}).get("is_channel"):
+        raise ValueError("Channels have no member titles; promote without --title.")
+    if chat_type is not None and chat_type not in ("chatTypeBasicGroup", "chatTypeSupergroup"):
+        raise ValueError("Member titles exist only in basic groups and supergroups.")
+
+
 def promote(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     user_id: int,
     *,
     rights: Iterable[str] = DEFAULT_RIGHTS,
@@ -94,9 +125,14 @@ def promote(
     channels do not have, so a title there is refused before anything changes
     rather than failing after the promotion went through.
     """
-    chat = resolve(client, chat_ref)
-    if title and (chat.get("type") or {}).get("is_channel"):
-        raise ValueError("Channels have no member titles; promote without --title.")
+    if isinstance(chat_ref, int) and title:
+        # A frozen numeric target: the type check still needs the real chat.
+        fetched = client.call("getChat", {"chat_id": chat_ref})
+        fetched_id = fetched.get("id")
+        chat = {**fetched, "id": fetched_id if isinstance(fetched_id, int) else chat_ref}
+    else:
+        chat = resolve(client, chat_ref)
+    check_member_title(chat, title)
     chat_id = int(chat["id"])
     result = _set_status(
         client,
@@ -107,11 +143,25 @@ def promote(
         allow_destructive=allow_destructive,
     )
     if title:
-        client.call(
-            "setChatMemberTag",
-            {"chat_id": chat_id, "user_id": user_id, "tag": title},
-            allow_write=allow_write,
-        )
+        from tdelegram.errors import TelegramError
+
+        try:
+            client.call(
+                "setChatMemberTag",
+                {"chat_id": chat_id, "user_id": user_id, "tag": title},
+                allow_write=allow_write,
+            )
+        except TelegramError as exc:
+            # The promotion itself has already happened; reporting this as a
+            # plain failure would invite a blind retry of the whole thing.
+            # Report the partial completion instead, with the title error.
+            return {
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "promotion": result,
+                "title_applied": False,
+                "title_error": str(exc),
+            }
     return result
 
 
@@ -135,7 +185,7 @@ def demote(
 
 def ban(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     user_id: int,
     *,
     until: int = 0,

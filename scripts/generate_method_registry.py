@@ -50,11 +50,19 @@ OVERRIDES: dict[str, tuple[str, str]] = {
     "setAuthenticationPhoneNumber": ("write", "advances the login state machine"),
     "setAuthenticationEmailAddress": ("write", "advances the login state machine"),
     "setTdlibParameters": ("write", "configures the TDLib instance"),
-    # Local/read-receipt side effects, deliberately classified read.
-    "viewMessages": ("read", "marks messages read; local/read-receipt state only"),
+    # Read receipts and other effects another person can see are gated as
+    # writes across the library, CLI and MCP alike: viewMessages tells the
+    # sender their message was read, openStory tells the poster, and the
+    # sponsored-chat methods register an ad impression. openChat stays a read:
+    # opening a chat marks nothing read (inbox/history/watch rely on that).
+    "viewMessages": ("write", "marks messages read; the sender sees a read receipt"),
     "openChat": ("read", "marks chat open; local/read-receipt state only"),
     "closeChat": ("read", "marks chat closed; local state only"),
-    "openMessageContent": ("read", "marks content viewed; local state only"),
+    "openMessageContent": ("write", "marks message content viewed; visible to others"),
+    "openStory": ("write", "the poster sees a story view"),
+    "openSponsoredChat": ("write", "registers a sponsored-chat view with the advertiser"),
+    "viewSponsoredChat": ("write", "registers an ad impression with the advertiser"),
+    "viewVideoMessageAdvertisement": ("write", "registers a video ad impression"),
     "downloadFile": ("read", "fetches bytes to local disk; no remote mutation"),
     "loadChats": ("read", "loads chat list into memory; local state only"),
     "getChats": ("read", "read-only chat list fetch"),
@@ -171,6 +179,35 @@ OVERRIDES: dict[str, tuple[str, str]] = {
     "increaseGiftAuctionBid": ("destructive", "commits more currency to a bid"),
     "transferBusinessAccountStars": ("destructive", "moves currency out of the account"),
     "transferGift": ("destructive", "hands a gift to someone else; irreversible"),
+    # Irreversible gift consumption, purchases and reversals that a `write`
+    # verdict would have let through with a single --yes.
+    "buyGiftUpgrade": ("destructive", "spends Telegram Stars on a gift upgrade"),
+    "craftGift": ("destructive", "permanently consumes the selected gifts"),
+    "sellGift": ("destructive", "sells a received gift for Telegram Stars"),
+    "processGiftPurchaseOffer": ("destructive", "settles a pending gift purchase offer"),
+    "applyPremiumGiftCode": ("destructive", "redeems a single-use Premium gift code"),
+    "giftPremiumWithStars": ("destructive", "buys Premium with Telegram Stars; funds leave"),
+    "launchPrepaidGiveaway": ("destructive", "spends Telegram Stars on a giveaway"),
+    "upgradeGift": ("destructive", "spends Telegram Stars upgrading a gift"),
+    "sendGiftPurchaseOffer": ("destructive", "commits to buying a gift at a price"),
+    "refundStarPayment": ("destructive", "reverses a star payment; funds move"),
+    # Adding a paid reaction commits Stars; committing the pending ones spends them.
+    "addPendingPaidMessageReaction": (
+        "destructive",
+        "commits a paid reaction; Telegram Stars leave",
+    ),
+    "addPendingLiveStoryReaction": (
+        "destructive",
+        "commits a paid reaction; Telegram Stars leave",
+    ),
+    "commitPendingPaidMessageReactions": (
+        "destructive",
+        "commits paid reactions; Telegram Stars leave",
+    ),
+    "commitPendingLiveStoryReactions": (
+        "destructive",
+        "commits paid reactions; Telegram Stars leave",
+    ),
     # A search* prefix made this a read, but star_count pays for the query.
     "searchPublicPosts": ("destructive", "can spend Telegram Stars on the search"),
     # Access you may not be able to regain.

@@ -223,6 +223,130 @@ def test_render_entities_uses_markdown_v2() -> None:
     assert rendered("textEntityTypeUnderline", "html") == "<u>hello</u>"
 
 
+def test_render_entities_utf16_offsets_and_nesting() -> None:
+    """Emoji before an entity, and entities inside entities, render whole."""
+    from tdelegram.entities import render_entities
+
+    # 😀 is two UTF-16 code units: bold "ab" starts at unit offset 2.
+    out = render_entities(
+        {
+            "text": "\U0001f600ab",
+            "entities": [{"offset": 2, "length": 2, "type": {"@type": "textEntityTypeBold"}}],
+        }
+    )
+    assert out == "\U0001f600*ab*"
+    # An entity ending at the string end after an emoji is not dropped.
+    out = render_entities(
+        {
+            "text": "a\U0001f600b",
+            "entities": [{"offset": 3, "length": 1, "type": {"@type": "textEntityTypeItalic"}}],
+        }
+    )
+    assert out == "a\U0001f600_b_"
+    # Nested: bold containing italic renders both, uncrossed.
+    out = render_entities(
+        {
+            "text": "hello world",
+            "entities": [
+                {"offset": 0, "length": 5, "type": {"@type": "textEntityTypeBold"}},
+                {"offset": 1, "length": 3, "type": {"@type": "textEntityTypeItalic"}},
+            ],
+        }
+    )
+    assert out == "*h_ell_o* world"
+    # Same span: stable nesting, no character eaten.
+    out = render_entities(
+        {
+            "text": "hello",
+            "entities": [
+                {"offset": 0, "length": 5, "type": {"@type": "textEntityTypeBold"}},
+                {"offset": 0, "length": 5, "type": {"@type": "textEntityTypeItalic"}},
+            ],
+        }
+    )
+    assert out == "*_hello_*"
+
+
+def test_render_entities_escapes_for_its_syntax() -> None:
+    from tdelegram.entities import render_entities
+
+    bold = [{"offset": 0, "length": 5, "type": {"@type": "textEntityTypeBold"}}]
+    assert render_entities({"text": "a*b_c", "entities": bold}) == r"*a\*b\_c*"
+    assert render_entities({"text": "a*b_c", "entities": []}) == r"a\*b\_c"
+    code = [{"offset": 0, "length": 3, "type": {"@type": "textEntityTypeCode"}}]
+    assert render_entities({"text": "a*b", "entities": code}) == "`a*b`"
+    link = [
+        {
+            "offset": 0,
+            "length": 1,
+            "type": {"@type": "textEntityTypeTextUrl", "url": "https://e.com/a)b c"},
+        }
+    ]
+    assert render_entities({"text": "x", "entities": link}) == r"[x](https://e.com/a\)b%20c)"
+    assert render_entities({"text": 'a < b & "q"', "entities": [
+        {"offset": 0, "length": 11, "type": {"@type": "textEntityTypeBold"}}
+    ]}, "html") == '<b>a &lt; b &amp; "q"</b>'
+    link_html = [
+        {
+            "offset": 0,
+            "length": 1,
+            "type": {"@type": "textEntityTypeTextUrl", "url": 'https://e.com/?a="1"'},
+        }
+    ]
+    assert render_entities({"text": "x", "entities": link_html}, "html") == (
+        '<a href="https://e.com/?a=&quot;1&quot;">x</a>'
+    )
+
+
+def test_links_of_uses_utf16_offsets() -> None:
+    from tdelegram import normalize
+
+    formatted = {
+        "text": "\U0001f600ping example.com now",
+        "entities": [
+            {"offset": 7, "length": 11, "type": {"@type": "textEntityTypeUrl"}}
+        ],
+    }
+    assert normalize.links_of(formatted) == ["example.com"]
+
+
+def test_entities_edge_cases() -> None:
+    import json as _json
+
+    import pytest
+
+    from tdelegram.entities import parse_entities, render_entities, utf16_to_python_index
+    from tdelegram.errors import TelegramError
+    from tdelegram.transport import FakeTransport
+
+    assert utf16_to_python_index("\U0001f600a", 1) is None, "inside a surrogate pair"
+    assert utf16_to_python_index("ab", 99) is None
+    assert utf16_to_python_index("ab", 2) == 2
+
+    class NumberExec(FakeTransport):
+        def execute(self, request: str) -> str | None:
+            return _json.dumps(5)
+
+    with pytest.raises(TelegramError):
+        parse_entities(NumberExec(), "hi", "markdown")
+    # A non-dict entity in the list is skipped, not fatal.
+    out = render_entities(
+        {"text": "hello", "entities": ["junk", {"offset": 0, "length": 5,
+         "type": {"@type": "textEntityTypeBold"}}]}
+    )
+    assert out == "*hello*"
+
+
+def test_parse_entities_html_sends_no_version_field() -> None:
+    from tdelegram.entities import parse_entities
+    from tdelegram.transport import FakeTransport
+
+    transport = FakeTransport()
+    formatted = parse_entities(transport, "<b>x</b>", "html")
+    assert formatted["@type"] == "formattedText"
+    assert transport.schema_violations == []
+
+
 def test_parse_date_relative_and_iso() -> None:
     from tdelegram.dates import parse_date
 
@@ -269,6 +393,135 @@ def test_forum_offset_triple_stops() -> None:
         assert len(seen) == 1  # second page repeats triple -> stop
     finally:
         client.close()
+
+
+def test_paginate_dedupes_within_a_page() -> None:
+    from tdelegram.paging import paginate
+
+    pages = [[{"id": 3}, {"id": 3}, {"id": 2}], [{"id": 2}, {"id": 1}]]
+
+    def _fetch(cursor: int) -> tuple[list[dict], int | None]:
+        if cursor >= len(pages):
+            return [], None
+        return pages[cursor], (cursor + 1 if cursor + 1 < len(pages) else None)
+
+    assert [i["id"] for i in paginate(_fetch)] == [3, 2, 1]
+
+
+def test_iter_topics_uses_the_servers_offset_triple() -> None:
+    """The next cursor comes from the reply, not derived from the last topic."""
+    from tdelegram.api import topics
+    from tdelegram.client import TelegramClient
+    from tdelegram.loop import reset_loops
+    from tdelegram.transport import FakeTransport
+
+    transport = FakeTransport()
+    offsets_seen: list[tuple[int, int, int]] = []
+
+    def _page(req: dict) -> dict:
+        triple = (req["offset_date"], req["offset_message_id"], req["offset_forum_topic_id"])
+        offsets_seen.append(triple)
+        if triple == (0, 0, 0):
+            return {
+                "@type": "forumTopics",
+                "topics": [
+                    {"info": {"forum_topic_id": 1}, "last_message": {"id": 90, "date": 5}},
+                    {"info": {"forum_topic_id": 2}, "last_message": {"id": 80, "date": 4}},
+                ],
+                "next_offset_date": 100,
+                "next_offset_message_id": 55,
+                "next_offset_forum_topic_id": 2,
+            }
+        return {
+            "@type": "forumTopics",
+            "topics": [{"info": {"forum_topic_id": 3}, "last_message": {"id": 70, "date": 3}}],
+            "next_offset_date": 0,
+            "next_offset_message_id": 0,
+            "next_offset_forum_topic_id": 0,
+        }
+
+    transport.add_simple_response("searchPublicChat", {"@type": "chat", "id": 10})
+    transport.add_response(lambda r: r.get("@type") == "getForumTopics", _page)
+    client = TelegramClient(transport)
+    try:
+        got = [t["info"]["forum_topic_id"] for t in topics.iter_topics(client, "somechat")]
+    finally:
+        client.close()
+        reset_loops()
+    assert got == [1, 2, 3]
+    assert offsets_seen == [(0, 0, 0), (100, 55, 2)]
+
+
+def test_a_zero_search_cursor_ends_the_walk() -> None:
+    """next_from_message_id 0 is the server's end-of-results, not a suggestion."""
+    from tdelegram.client import TelegramClient
+    from tdelegram.loop import reset_loops
+    from tdelegram.paging import paginate, search_pages
+    from tdelegram.transport import FakeTransport
+
+    transport = FakeTransport()
+    transport.add_simple_response(
+        "searchChatMessages",
+        {
+            "@type": "foundChatMessages",
+            "messages": [{"id": 9, "chat_id": 5}],
+            "next_from_message_id": 0,
+        },
+    )
+    client = TelegramClient(transport)
+    try:
+        got = [m["id"] for m in paginate(search_pages(client, 5, ""))]
+    finally:
+        client.close()
+        reset_loops()
+    assert got == [9]
+    asked = [r for _, r in transport.sent if r.get("@type") == "searchChatMessages"]
+    assert len(asked) == 1
+
+
+def test_topic_history_uses_the_forum_topic_endpoint() -> None:
+    from tdelegram.api import messages
+    from tdelegram.client import TelegramClient
+    from tdelegram.loop import reset_loops
+    from tdelegram.transport import FakeTransport
+
+    transport = FakeTransport()
+    transport.add_simple_response(
+        "getChat", {"@type": "chat", "id": 5, "type": {"@type": "chatTypeSupergroup"}}
+    )
+    transport.add_simple_response(
+        "getForumTopicHistory",
+        {
+            "@type": "messages",
+            "messages": [
+                {
+                    "@type": "message",
+                    "id": 3,
+                    "chat_id": 5,
+                    "date": 1_700_000_000,
+                    "topic_id": {"@type": "messageTopicForum", "forum_topic_id": 7},
+                    "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+                    "content": {
+                        "@type": "messageText",
+                        "text": {"@type": "formattedText", "text": "in topic", "entities": []},
+                    },
+                }
+            ],
+        },
+    )
+    transport.add_simple_response("getUser", {"@type": "user", "id": 7, "first_name": "Ada"})
+    transport.add_simple_response("getChatHistory", {"@type": "messages", "messages": []})
+    client = TelegramClient(transport)
+    try:
+        got = list(messages.iter_history(client, "5", topic_id=7, maximum=5))
+    finally:
+        client.close()
+        reset_loops()
+    assert [r["message_id"] for r in got] == [3]
+    methods = [r.get("@type") for _, r in transport.sent]
+    assert "getForumTopicHistory" in methods
+    topic_request = next(r for _, r in transport.sent if r.get("@type") == "getForumTopicHistory")
+    assert topic_request["forum_topic_id"] == 7
 
 
 def test_flood_retry_reads_only() -> None:

@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any
 
+import pytest
+
 from tdelegram.client import TelegramClient
 from tdelegram.transport import FakeTransport
 
@@ -93,3 +95,57 @@ def test_waiting_leaves_the_update_queue_alone(
     while (event := client.next_update(timeout=0.2)) is not None:
         kinds.append(event["@type"])
     assert kinds == ["updateNewMessage", "updateConnectionState"]
+
+
+def test_a_flooded_read_sleeps_the_full_hinted_delay(
+    client: TelegramClient, transport: FakeTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server's 27s is slept in full, not capped at five seconds."""
+    from tdelegram import client as client_module
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(client_module, "sleep_retry", lambda d: sleeps.append(d))
+    calls = {"n": 0}
+
+    def _answer(request: dict[str, Any]) -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"@type": "error", "code": 429, "message": "FLOOD_WAIT_27"}
+        return {"@type": "user", "id": 7}
+
+    transport.add_response(lambda r: r.get("@type") == "getMe", _answer)
+    assert client.call("getMe", {})["id"] == 7
+    assert sleeps == [27.0]
+
+
+def test_a_flooded_write_is_never_retried(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    transport.add_simple_response(
+        "sendMessage", {"@type": "error", "code": 429, "message": "FLOOD_WAIT_9"}
+    )
+    with pytest.raises(Exception, match="FLOOD_WAIT_9"):  # noqa: B017
+        client.call("sendMessage", {"chat_id": 1}, allow_write=True)
+    sent = [req for _, req in transport.sent if req.get("@type") == "sendMessage"]
+    assert len(sent) == 1
+
+
+def test_flood_wait_beyond_the_total_budget_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tdelegram import client as client_module
+    from tdelegram.errors import FloodWait, RetryPolicy
+
+    transport = FakeTransport()
+    tight = TelegramClient(
+        transport, retry_policy=RetryPolicy(max_attempts=4, max_total_wait=10.0)
+    )
+    try:
+        monkeypatch.setattr(client_module, "sleep_retry", lambda d: pytest.fail("over budget"))
+        transport.add_simple_response(
+            "getMe", {"@type": "error", "code": 429, "message": "FLOOD_WAIT_27"}
+        )
+        with pytest.raises(FloodWait):
+            tight.call("getMe", {})
+    finally:
+        tight.close()
