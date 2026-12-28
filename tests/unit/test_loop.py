@@ -264,3 +264,138 @@ def test_serialization_and_send_errors_leave_no_pending_calls() -> None:
         assert pending_count(loop_for(transport)) == 0
     with pytest.raises(RuntimeError, match="closed"):
         client.call("getMe")
+
+
+def test_bounded_update_queue_drop_oldest_and_timeout() -> None:
+    import queue as _queue
+
+    from tdelegram.loop import _BoundedUpdateQueue
+
+    q = _BoundedUpdateQueue(maxsize=3)
+    assert q.put_drop_oldest({"n": 1}) is False
+    assert q.put_drop_oldest({"n": 2}) is False
+    assert q.put_drop_oldest({"n": 3}) is False
+    assert q.put_drop_oldest({"n": 4}) is True
+    assert q.qsize() == 3
+    assert [q.get(timeout=0.1)["n"] for _ in range(3)] == [2, 3, 4]
+    try:
+        q.get(timeout=0.05)
+        raise AssertionError("expected queue.Empty")
+    except _queue.Empty:
+        pass
+    try:
+        q.get(timeout=0)
+        raise AssertionError("expected queue.Empty")
+    except _queue.Empty:
+        pass
+
+
+def test_call_batch_is_concurrent_ordered_and_retries_flood(monkeypatch: object) -> None:
+    import json as _json
+    import threading
+
+    import pytest
+
+    from tdelegram import client as client_module
+
+    mp = pytest.MonkeyPatch()
+    sleeps: list[float] = []
+    mp.setattr(client_module, "sleep_retry", lambda d: sleeps.append(d))
+    try:
+        entered = threading.Barrier(3, timeout=3.0)
+        seen_ids: set[int] = set()
+        seen_lock = threading.Lock()
+        flood_once = {"done": False}
+
+        class ConcurrentTransport(FakeTransport):
+            def send(self, client_id: int, request: str) -> None:
+                req = _json.loads(request)
+                if req.get("@type") == "getChat":
+                    cid = req["chat_id"]
+                    if cid in (1, 2, 3):
+
+                        def _reply() -> None:
+                            with seen_lock:
+                                first = cid not in seen_ids
+                                seen_ids.add(cid)
+                            if first:
+                                entered.wait()
+                            if cid == 2 and not flood_once["done"]:
+                                flood_once["done"] = True
+                                payload = {
+                                    "@type": "error",
+                                    "code": 429,
+                                    "message": "FLOOD_WAIT_1",
+                                }
+                            else:
+                                payload = {"@type": "chat", "id": cid}
+                            payload["@client_id"] = client_id
+                            payload["@extra"] = req["@extra"]
+                            self._inbox.put(_json.dumps(payload))
+
+                        threading.Thread(target=_reply, daemon=True).start()
+                        return
+                super().send(client_id, request)
+
+        transport = ConcurrentTransport()
+        with TelegramClient(transport, read_concurrency=3) as client:
+            results = client.call_batch(
+                [("getChat", {"chat_id": i}) for i in (1, 2, 3)]
+            )
+            assert [r["id"] for r in results] == [1, 2, 3]
+            extras = [r["@extra"] for _, r in transport.sent if r.get("@type") == "getChat"]
+            assert len(extras) == len(set(extras))
+            assert sleeps == [1.0]
+            # Wait for retry reply
+            assert pending_count(loop_for(transport)) == 0
+    finally:
+        mp.undo()
+
+
+def test_call_batch_refuses_writes_and_cleans_up_on_error() -> None:
+    import json as _json
+
+    import pytest
+
+    from tdelegram.errors import DestructiveConfirmationRequired, WriteConfirmationRequired
+
+    transport = FakeTransport()
+    with TelegramClient(transport) as client:
+        with pytest.raises(WriteConfirmationRequired):
+            client.call_batch([("getMe", {}), ("sendMessage", {"chat_id": 1})])
+        with pytest.raises(DestructiveConfirmationRequired):
+            client.call_batch([("getMe", {}), ("deleteChatHistory", {"chat_id": 1})])
+        assert not transport.sent
+
+        transport.add_response(
+            lambda r: r.get("@type") == "getChat" and r.get("chat_id") == 2,
+            {"@type": "error", "code": 400, "message": "not found"},
+        )
+        transport.add_response(
+            lambda r: r.get("@type") == "getChat" and r.get("chat_id") != 2,
+            lambda r: {"@type": "chat", "id": r["chat_id"]},
+        )
+        tolerant = client.call_batch_tolerant(
+            [("getChat", {"chat_id": i}) for i in (1, 2, 3)]
+        )
+        assert [r["id"] if r else None for r in tolerant] == [1, None, 3]
+
+    # Mid-batch error cleans up unawaited in-flight requests.
+    class HalfSilent(FakeTransport):
+        def send(self, client_id: int, request: str) -> None:
+            req = _json.loads(request)
+            if req.get("@type") == "getChat" and req.get("chat_id") == 2:
+                return  # never answer chat 2
+            super().send(client_id, request)
+
+    silent = HalfSilent()
+    silent.add_response(
+        lambda r: r.get("@type") == "getChat" and r.get("chat_id") == 1,
+        {"@type": "error", "code": 400, "message": "boom"},
+    )
+    with TelegramClient(silent) as client:
+        with pytest.raises(Exception, match="boom"):
+            client.call_batch([("getChat", {"chat_id": 1}), ("getChat", {"chat_id": 2})])
+        assert pending_count(loop_for(silent)) == 0
+        assert abandoned_count(loop_for(silent)) == 1
+

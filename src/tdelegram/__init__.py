@@ -1,7 +1,5 @@
 """TDelegram: a full-featured Telegram client library + CLI backed by TDLib."""
 
-from importlib import metadata as _metadata
-
 from tdelegram.client import TelegramClient
 from tdelegram.config import ClientConfig
 from tdelegram.errors import (
@@ -32,6 +30,8 @@ def _installed_version() -> str:
     # here had to be bumped by hand and nothing checked that it was, so a
     # release that bumped only pyproject.toml would have reported the version
     # before it. Reinstall after a bump for a dev checkout to see it.
+    from importlib import metadata as _metadata
+
     try:
         return _metadata.version("tdelegram")
     except _metadata.PackageNotFoundError:
@@ -39,4 +39,9 @@ def _installed_version() -> str:
         return "0+unknown"
 
 
-__version__ = _installed_version()
+def __getattr__(name: str) -> str:
+    if name == "__version__":
+        value = _installed_version()
+        globals()["__version__"] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

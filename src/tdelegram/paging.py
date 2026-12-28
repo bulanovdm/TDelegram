@@ -17,14 +17,14 @@ PageFn = Callable[[int], tuple[list[dict[str, Any]], int | None]]
 """Fetch one page from a cursor. Returns (items, next_cursor)."""
 
 
-def paginate(
+def paginate_pages(
     fetch: PageFn,
     *,
     maximum: int | None = None,
     stop_when: Callable[[dict[str, Any]], bool] | None = None,
     start: int = 0,
-) -> Iterator[dict[str, Any]]:
-    """Walk pages from `start` (0: the newest end) until the cursor gives out.
+) -> Iterator[list[dict[str, Any]]]:
+    """Walk pages from `start` (0: the newest end), yielding each deduplicated page slice.
 
     Dedup is in-page plus against the previous page only, so a walk holds
     O(page) identities no matter how long it runs -- the seen-set used to
@@ -55,20 +55,36 @@ def paginate(
         if not fresh:
             return
         stop_after_page = False
+        batch: list[dict[str, Any]] = []
         for item in fresh:
             if stop_when is not None and stop_when(item):
                 stop_after_page = True
                 continue
-            yield item
+            batch.append(item)
             yielded += 1
             if maximum is not None and yielded >= maximum:
+                yield batch
                 return
+        if batch:
+            yield batch
         previous = current_page
         if stop_after_page:
             return
         if next_cursor is None or next_cursor == cursor or next_cursor == 0:
             return
         cursor = next_cursor
+
+
+def paginate(
+    fetch: PageFn,
+    *,
+    maximum: int | None = None,
+    stop_when: Callable[[dict[str, Any]], bool] | None = None,
+    start: int = 0,
+) -> Iterator[dict[str, Any]]:
+    """Walk pages from `start` (0: the newest end) until the cursor gives out."""
+    for page in paginate_pages(fetch, maximum=maximum, stop_when=stop_when, start=start):
+        yield from page
 
 
 def _identity(item: dict[str, Any]) -> Any:

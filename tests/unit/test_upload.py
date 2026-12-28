@@ -440,3 +440,97 @@ def test_a_chat_tdlib_refuses_to_resolve_is_no_news_either(
         "getChat", {"@type": "error", "code": 400, "message": "Chat not found"}
     )
     assert media_api.unsent(client, "7") == []
+
+
+def test_download_wakes_on_update_file_without_polling_get_file(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    transport.add_simple_response(
+        "downloadFile",
+        {
+            "@type": "file",
+            "id": 9,
+            "local": {
+                "path": "/tmp/partial.bin",
+                "is_downloading_active": True,
+                "is_downloading_completed": False,
+            },
+        },
+    )
+    timer = threading.Timer(
+        0.05,
+        transport.add_update,
+        [
+            {
+                "@type": "updateFile",
+                "file": {
+                    "@type": "file",
+                    "id": 9,
+                    "local": {
+                        "path": "/tmp/done.bin",
+                        "is_downloading_active": False,
+                        "is_downloading_completed": True,
+                    },
+                },
+            }
+        ],
+        {"client_id": client.client_id},
+    )
+    timer.start()
+    try:
+        result = media_api.download(client, 9, timeout=5.0)
+    finally:
+        timer.cancel()
+    assert result["local"]["path"] == "/tmp/done.bin"
+    assert not any(req.get("@type") == "getFile" for _, req in transport.sent)
+
+
+def test_transcribe_uses_scoped_subscription_and_skips_extra_lookups(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    transport.add_simple_response("getChat", {"@type": "chat", "id": CHAT_ID})
+    transport.add_simple_response(
+        "getMessage",
+        {
+            "@type": "message",
+            "id": 55,
+            "chat_id": CHAT_ID,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 777},
+            "content": {
+                "@type": "messageVoiceNote",
+                "voice_note": {"voice": {"id": 12}},
+            },
+        },
+    )
+    # Unrelated update already sitting in the shared queue must not interfere.
+    transport.add_update(
+        {"@type": "updateNewMessage", "message": {"id": 1}}, client_id=client.client_id
+    )
+
+    def _recognize(request: dict[str, Any]) -> dict[str, Any]:
+        transport.add_update(
+            {
+                "@type": "updateMessageContent",
+                "chat_id": CHAT_ID,
+                "message_id": 55,
+                "new_content": {
+                    "@type": "messageVoiceNote",
+                    "voice_note": {
+                        "speech_recognition_result": {
+                            "@type": "speechRecognitionResultText",
+                            "text": "hello world",
+                        }
+                    },
+                },
+            },
+            client_id=client.client_id,
+        )
+        return {"@type": "ok"}
+
+    transport.add_response(lambda r: r.get("@type") == "recognizeSpeech", _recognize)
+    result = media_api.transcribe(client, "1", 55, allow_write=True, timeout=5.0)
+    assert result["transcript"] == "hello world"
+    sent_methods = [req.get("@type") for _, req in transport.sent]
+    assert sent_methods.count("getChat") == 1
+    assert "getUser" not in sent_methods
+

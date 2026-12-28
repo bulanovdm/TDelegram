@@ -35,7 +35,7 @@ from tdelegram.client import TelegramClient
 from tdelegram.dates import parse_date
 from tdelegram.errors import TelegramError
 from tdelegram.files import download
-from tdelegram.paging import history_pages, paginate
+from tdelegram.paging import history_pages, paginate_pages
 
 MESSAGES = "messages.jsonl"
 STATE = "state.json"
@@ -43,6 +43,7 @@ CHAT = "chat.json"
 MEDIA = "media"
 # How often, in messages, the checkpoint catches up with the file.
 CHECKPOINT_EVERY = 100
+_SAFE_NAME_RE = re.compile(r"[^\w.\-]+")
 
 
 def export_chat(
@@ -53,10 +54,13 @@ def export_chat(
     since: str | int | None = None,
     media: bool = False,
     maximum: int | None = None,
+    media_prefetch: int = 4,
 ) -> dict[str, Any]:
     """Bring the export in `out_dir` up to date. Returns a summary of the run."""
     if maximum is not None and maximum <= 0:
         raise ValueError(f"maximum must be positive, got {maximum!r}.")
+    if media_prefetch < 0:
+        raise ValueError(f"media_prefetch must be non-negative, got {media_prefetch!r}.")
     out = Path(out_dir).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     chat = resolve(client, chat_ref)
@@ -78,7 +82,7 @@ def export_chat(
     record = normalize.chat_record(chat, detail=detail_of(client, chat))
     (out / CHAT).write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", "utf-8")
     writer = _Writer(client, out, chat, media=media)
-    run = _Run(client, chat_id, state, writer, out, maximum)
+    run = _Run(client, chat_id, state, writer, out, maximum, media_prefetch=media_prefetch)
     try:
         if state["newest_id"] is not None:
             resuming = bool(state.get("upper"))
@@ -172,6 +176,8 @@ class _Run:
         writer: _Writer,
         out: Path,
         maximum: int | None,
+        *,
+        media_prefetch: int = 4,
     ) -> None:
         self._client = client
         self._chat_id = chat_id
@@ -179,11 +185,12 @@ class _Run:
         self._writer = writer
         self._out = out
         self._maximum = maximum
+        self._media_prefetch = media_prefetch
         self.written = 0
         self.exhausted = False
 
-    def _walk(self, start: int) -> tuple[Iterator[dict[str, Any]], dict[str, Any]]:
-        """Messages from `start` (0: the newest) back towards the beginning.
+    def _walk_pages(self, start: int) -> tuple[Iterator[list[dict[str, Any]]], dict[str, Any]]:
+        """Pages from `start` (0: the newest) back towards the beginning.
 
         The flag says how the walk ended: True only when a fetch came back
         empty -- the beginning of the history, proven. A walk can also end
@@ -206,7 +213,7 @@ class _Run:
                 ended["clean"] = True
             return items, nxt
 
-        return paginate(_fetch, start=start), ended
+        return paginate_pages(_fetch, start=start), ended
 
     def _counted(self) -> bool:
         """Count a message just written; False once this run's budget is spent.
@@ -229,6 +236,42 @@ class _Run:
         self._writer.flush()
         _save_state(self._out, self._state)
 
+    def _remaining(self) -> int | None:
+        return None if self._maximum is None else max(0, self._maximum - self.written)
+
+    def _write_page(
+        self, to_write: list[dict[str, Any]], on_written: Any
+    ) -> bool:
+        """Prefetch senders and slide media prefetch window over `to_write`.
+
+        Returns True when the run budget is exhausted.
+        """
+        self._writer.prefetch_senders(to_write)
+        media_queue = self._writer.eligible_media_ids(to_write)
+        pending_set = set(media_queue)
+        next_prefetch = (
+            self._writer.kick_media_prefetch(media_queue, 0, self._media_prefetch)
+            if self._media_prefetch > 1
+            else 0
+        )
+        try:
+            for message in to_write:
+                self._writer.write(message)
+                if pending_set and self._media_prefetch > 1 and next_prefetch < len(media_queue):
+                    found = normalize.media_of(message)
+                    fid = found.get("file_id") if found else None
+                    if isinstance(fid, int) and fid in pending_set:
+                        pending_set.discard(fid)
+                        next_prefetch = self._writer.kick_media_prefetch(
+                            media_queue, next_prefetch, 1
+                        )
+                on_written(int(message.get("id") or 0))
+                if not self._counted():
+                    return True
+        finally:
+            self._writer.clear_prefetched_media()
+        return False
+
     def newer(self) -> None:
         """Everything above the newest message already saved.
 
@@ -241,25 +284,36 @@ class _Run:
         upper: dict[str, int] = dict(state.get("upper") or {})
         if upper:
             state["complete"] = False  # a saved gap is open, whatever older said
-        walk, ended = self._walk(upper.get("low", 0))
-        for message in walk:
-            mid = int(message.get("id") or 0)
-            if mid <= saved:
-                break
-            state["complete"] = False  # newer messages exist above the anchor
-            if upper and mid >= upper["low"]:
-                continue  # written by the interrupted run
-            self._writer.write(message)
+        pages, ended = self._walk_pages(upper.get("low", 0))
+        reached_saved = False
+
+        def _mark(mid: int) -> None:
             upper.setdefault("high", mid)
             upper["low"] = mid
             state["upper"] = upper
-            if not self._counted():
+
+        for page in pages:
+            to_write: list[dict[str, Any]] = []
+            remaining = self._remaining()
+            for message in page:
+                mid = int(message.get("id") or 0)
+                if mid <= saved:
+                    reached_saved = True
+                    break
+                state["complete"] = False  # newer messages exist above the anchor
+                if upper and mid >= upper["low"]:
+                    continue  # written by the interrupted run
+                to_write.append(message)
+                if remaining is not None and len(to_write) >= remaining:
+                    break
+            if to_write and self._write_page(to_write, _mark):
                 return
-        else:
+            if reached_saved:
+                break
+        if not reached_saved and not ended["clean"]:
             # A repeated page is not proof that we reached the saved range.
             # Keep its checkpoint so the next attempt can still fill the gap.
-            if not ended["clean"]:
-                return
+            return
         # Reaching the saved anchor closed the gap: the newest stretch is
         # current again, so an older-complete export is complete -- and the
         # next run revisits the newest from the top as usual.
@@ -271,20 +325,32 @@ class _Run:
     def older(self, since_ts: int | None) -> None:
         """Everything below the oldest message saved, back to `since` or the start."""
         state = self._state
-        walk, ended = self._walk(state["oldest_id"] or 0)
-        for message in walk:
-            mid = int(message.get("id") or 0)
-            if state["oldest_id"] is not None and mid >= state["oldest_id"]:
-                continue
-            date = message.get("date")
-            if since_ts is not None and isinstance(date, int) and date < since_ts:
-                state.update(complete=True, older_complete=True, since=since_ts)
-                return
-            self._writer.write(message)
+        pages, ended = self._walk_pages(state["oldest_id"] or 0)
+
+        def _mark(mid: int) -> None:
             if state["newest_id"] is None:
                 state["newest_id"] = mid
             state["oldest_id"] = mid
-            if not self._counted():
+
+        for page in pages:
+            to_write: list[dict[str, Any]] = []
+            hit_since = False
+            remaining = self._remaining()
+            for message in page:
+                mid = int(message.get("id") or 0)
+                if state["oldest_id"] is not None and mid >= state["oldest_id"]:
+                    continue
+                date = message.get("date")
+                if since_ts is not None and isinstance(date, int) and date < since_ts:
+                    hit_since = True
+                    break
+                to_write.append(message)
+                if remaining is not None and len(to_write) >= remaining:
+                    break
+            if to_write and self._write_page(to_write, _mark):
+                return
+            if hit_since:
+                state.update(complete=True, older_complete=True, since=since_ts)
                 return
         # paginate also stops on a page with nothing fresh -- which is how a
         # walk normally ends: the final fetch starts from the oldest message
@@ -316,15 +382,70 @@ class _Writer:
         self._media = media
         self._protected = bool(chat.get("has_protected_content"))
         self._names = SenderNames(client)
+        chat_id = chat.get("id")
+        if isinstance(chat_id, int):
+            self._names.seed_chat(chat_id, chat.get("title"))
         self._file = (out / MESSAGES).open("a", encoding="utf-8")
+        self._media_dir_ready = False
+        self._prefetched_media: dict[int, dict[str, Any]] = {}
         self.media_saved = 0
         self.media_skipped = 0
+
+    def prefetch_senders(self, messages: list[dict[str, Any]]) -> None:
+        self._names.prefetch(messages)
+
+    def eligible_media_ids(self, messages: list[dict[str, Any]]) -> list[int]:
+        if not self._media or self._protected:
+            return []
+        ids: list[int] = []
+        seen: set[int] = set()
+        for message in messages:
+            if message.get("can_be_saved") is False:
+                continue
+            found = normalize.media_of(message)
+            file_id = found.get("file_id") if found else None
+            if isinstance(file_id, int) and file_id not in seen:
+                seen.add(file_id)
+                ids.append(file_id)
+        return ids
+
+    def kick_media_prefetch(self, file_ids: list[int], start: int, count: int) -> int:
+        if count <= 0 or start >= len(file_ids) or not self._media or self._protected:
+            return start
+        if count == 1 and start == 0:
+            return start
+        batch = file_ids[start : start + count]
+        if not batch:
+            return start
+        results = self._client.call_batch_tolerant(
+            [
+                (
+                    "downloadFile",
+                    {
+                        "file_id": fid,
+                        "priority": 1,
+                        "offset": 0,
+                        "limit": 0,
+                        "synchronous": False,
+                    },
+                )
+                for fid in batch
+            ],
+            concurrency=len(batch),
+        )
+        for fid, res in zip(batch, results, strict=True):
+            if res is not None and (res.get("local") or {}).get("is_downloading_completed"):
+                self._prefetched_media[fid] = res
+        return start + len(batch)
+
+    def clear_prefetched_media(self) -> None:
+        self._prefetched_media.clear()
 
     def write(self, message: dict[str, Any]) -> None:
         record = self._names.label(normalize.message_record(message))
         if self._media and record.get("media"):
             self._save_media(message, record)
-        self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._file.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     def _save_media(self, message: dict[str, Any], record: dict[str, Any]) -> None:
         if self._protected or message.get("can_be_saved") is False:
@@ -333,7 +454,9 @@ class _Writer:
             return
         found = record["media"]
         try:
-            file = download(self._client, int(found["file_id"]))
+            fid = int(found["file_id"])
+            prefetched = self._prefetched_media.pop(fid, None)
+            file = prefetched if prefetched is not None else download(self._client, fid)
         except (TelegramError, KeyError, TypeError, ValueError) as exc:
             record["media_error"] = str(exc)
             return
@@ -345,7 +468,9 @@ class _Writer:
         fallback = f"{found.get('kind', 'file')}{Path(source).suffix}"
         name = safe_name(found.get("file_name") or fallback)
         target = self._out / MEDIA / f"{record['message_id']}-{name}"
-        target.parent.mkdir(exist_ok=True)
+        if not self._media_dir_ready:
+            target.parent.mkdir(exist_ok=True)
+            self._media_dir_ready = True
         shutil.copyfile(source, target)
         record["media_path"] = str(target.relative_to(self._out))
         self.media_saved += 1
@@ -359,5 +484,5 @@ class _Writer:
 
 def safe_name(name: str) -> str:
     """A file name that cannot climb out of the media directory or break a shell."""
-    cleaned = re.sub(r"[^\w.\-]+", "_", name).lstrip(".")
+    cleaned = _SAFE_NAME_RE.sub("_", name).lstrip(".")
     return cleaned[:120] or "file"

@@ -16,7 +16,6 @@ td_api.tl as `methods.json`.
 
 from __future__ import annotations
 
-import difflib
 import json
 import re
 from functools import lru_cache
@@ -42,6 +41,7 @@ def _shapes() -> dict[str, Any]:
     for name, entry in data["constructors"].items():
         classes.setdefault(entry["type"], []).append(name)
     data["classes"] = {name: sorted(members) for name, members in classes.items()}
+    data["class_sets"] = {name: frozenset(members) for name, members in classes.items()}
     return data
 
 
@@ -100,6 +100,8 @@ def describe(name: str) -> dict[str, Any] | None:
 
 def suggest(name: str, *, limit: int = 10) -> list[str]:
     """Names close to one the schema does not know, for a helpful refusal."""
+    import difflib
+
     shapes = _shapes()
     known = [*shapes["functions"], *shapes["constructors"], *shapes["classes"]]
     folded = name.casefold()
@@ -143,6 +145,8 @@ def validate(request: dict[str, Any]) -> list[str]:
         return ["the request has no @type"]
     entry = function(method)
     if entry is None:
+        import difflib
+
         hint = difflib.get_close_matches(method, _shapes()["functions"], n=1)
         suffix = f"; did you mean {hint[0]}?" if hint else ""
         return [f"{method} is not a TDLib function{suffix}"]
@@ -164,6 +168,8 @@ def _check_fields(
             continue
         expected = fields.get(key)
         if expected is None:
+            import difflib
+
             hint = difflib.get_close_matches(key, list(fields), n=1)
             detail = f"did you mean {hint[0]!r}?" if hint else f"it takes {_names(fields)}"
             problems.append(f"{path}: {owner} has no field {key!r}; {detail}")
@@ -216,11 +222,13 @@ def _check_value(tl_type: str, value: Any, path: str, problems: list[str], depth
             return
         name = tl_type
     else:
-        members = constructors_of(tl_type)
+        member_set: frozenset[str] = _shapes()["class_sets"].get(tl_type, frozenset())
         if not declared:
+            members = constructors_of(tl_type)
             problems.append(f"{path}: {tl_type} needs an @type, one of {_names(members)}")
             return
-        if declared not in members:
+        if declared not in member_set:
+            members = constructors_of(tl_type)
             problems.append(
                 f"{path}: {declared!r} is not a {tl_type}; use one of {_names(members)}"
             )

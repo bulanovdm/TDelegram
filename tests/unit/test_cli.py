@@ -2443,3 +2443,68 @@ def test_json_single_record_replaces_the_previous_document(tmp_path) -> None:
     emit({"n": 1}, out=str(path), fmt="json")
     emit({"n": 2}, out=str(path), fmt="json")
     assert json.loads(path.read_text()) == {"n": 2}
+
+
+def test_emit_many_opens_output_file_once(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    from tdelegram.cli.output import emit_many
+
+    real_open = builtins.open
+    out = tmp_path / "stream.jsonl"
+    opens: list[str] = []
+
+    def _counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(file) == str(out):
+            opens.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _counting_open)
+    emit_many([{"i": i} for i in range(10)], fmt="jsonl", out=str(out))
+    assert len(opens) == 1
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 10
+
+
+def test_chat_list_unread_with_small_limit_starts_at_thousand(cli: FakeTransport) -> None:
+    ids = list(range(1, 50))
+    cli.add_response(
+        lambda r: r.get("@type") == "getChats",
+        lambda r: {"@type": "chats", "chat_ids": ids[: r["limit"]]},
+    )
+    cli.add_response(
+        lambda r: r.get("@type") == "getChat",
+        lambda r: {
+            "@type": "chat",
+            "id": r["chat_id"],
+            "title": f"c{r['chat_id']}",
+            "unread_count": 1 if r["chat_id"] in (30, 40) else 0,
+        },
+    )
+    result = runner.invoke(cli_main.app, ["chat", "list", "--unread", "--limit", "2"])
+    assert result.exit_code == 0
+    assert [r["chat_id"] for r in _lines(result)] == [30, 40]
+    limits = [req["limit"] for _, req in cli.sent if req.get("@type") == "getChats"]
+    assert limits == [1000]
+
+
+def test_msg_delete_mine_and_media_upload_resolve_chat_once(cli: FakeTransport) -> None:
+    _script_own_messages(cli, 1)
+    cli.sent.clear()
+    result = runner.invoke(cli_main.app, ["msg", "delete-mine", "--chat", "somechat"])
+    assert result.exit_code == 2
+    assert _sent(cli).count("searchPublicChat") == 1
+
+    cli._rules.clear()
+    cli.add_response(
+        lambda r: r.get("@type") == "getAuthorizationState",
+        answer_probe(cli, {"@type": "authorizationStateReady"}),
+    )
+    cli.add_simple_response("searchPublicChat", {"@type": "chat", "id": 5})
+    cli.add_simple_response("getChatHistory", {"@type": "messages", "messages": []})
+    cli.sent.clear()
+    upload_res = runner.invoke(
+        cli_main.app, ["media", "upload", "--chat", "somechat", "--path", "/tmp/a.pdf"]
+    )
+    assert upload_res.exit_code == 2
+    assert _sent(cli).count("searchPublicChat") == 1
+

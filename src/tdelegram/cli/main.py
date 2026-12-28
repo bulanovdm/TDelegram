@@ -488,7 +488,7 @@ def msg_delete_mine(
         ids: list[int] = []
         newest = oldest = None
         for record in messages.iter_own_messages(
-            client, str(chat_id), since=since, until=until, maximum=limit
+            client, chat_id, since=since, until=until, maximum=limit
         ):
             ids.append(int(record["message_id"]))
             newest = newest or record["date"]
@@ -704,16 +704,18 @@ def media_upload(
     closing it mid-upload leaves the message unsent, so the command does not
     return before the outcome is known.
     """
+    from tdelegram.api import chats as chats_api
     from tdelegram.api import media as media_api
 
     with session(_ctx()) as client:
-        earlier = media_api.unsent(client, chat)
+        chat_id = chats_api.resolve_id(client, chat)
+        earlier = media_api.unsent(client, chat_id)
         if earlier:
             warn(_unsent_warning(earlier, Path(path).name))
         result = perform(
             _ctx(),
             lambda w, d: media_api.upload(
-                client, chat, path, caption=caption, timeout=timeout, allow_write=w
+                client, chat_id, path, caption=caption, timeout=timeout, allow_write=w
             ),
         )
         _emit(result)
@@ -818,6 +820,7 @@ def admin_promote(
                 user,
                 rights=granted,
                 title=title,
+                chat=chat_obj,
                 allow_write=w,
                 allow_destructive=d,
             ),

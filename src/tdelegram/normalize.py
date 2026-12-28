@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any
+
+from tdelegram.entities import Utf16Mapper
+
+_CAMEL_SPLIT_RE = re.compile(r"(?<!^)(?=[A-Z])")
 
 
 def iso_date(timestamp: Any) -> str | None:
@@ -29,33 +34,45 @@ def entities_of(value: dict[str, Any] | None) -> list[dict[str, Any]]:
     return [e for e in entities if isinstance(e, dict)]
 
 
-def links_of(value: dict[str, Any] | None) -> list[str]:
+def _links_from_entities(text: str, entities: list[dict[str, Any]]) -> list[str]:
+    if not entities:
+        return []
     links: list[str] = []
-    for entity in entities_of(value):
+    mapper: Utf16Mapper | None = None
+    for entity in entities:
         etype = entity.get("type") or {}
-        if etype.get("@type") == "textEntityTypeTextUrl":
+        kind = etype.get("@type")
+        if kind == "textEntityTypeTextUrl":
             url = etype.get("url")
             if url:
                 links.append(str(url))
-        elif etype.get("@type") == "textEntityTypeUrl":
+        elif kind == "textEntityTypeUrl":
             # Entity offsets are UTF-16 code units, not Python indices: an
             # emoji before the URL shifted the slice this used to take.
-            from tdelegram.entities import utf16_to_python_index
-
-            text = formatted_text(value)
+            if mapper is None:
+                mapper = Utf16Mapper(text)
             try:
                 offset = int(entity.get("offset", 0))
                 length = int(entity.get("length", 0))
             except (ValueError, TypeError):
                 continue
-            start = utf16_to_python_index(text, offset)
-            end = utf16_to_python_index(text, offset + length)
+            start = mapper.to_python_index(offset)
+            end = mapper.to_python_index(offset + length)
             if start is None or end is None:
                 continue
             link = text[start:end]
             if link:
                 links.append(link)
     return links
+
+
+def links_of(value: dict[str, Any] | None) -> list[str]:
+    if not value:
+        return []
+    entities = entities_of(value)
+    if not entities:
+        return []
+    return _links_from_entities(formatted_text(value), entities)
 
 
 # Keys that carry text inside TDLib's nested rich-text/page-block structures.
@@ -255,9 +272,10 @@ def buttons_of(message: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
+@lru_cache(maxsize=64)
 def _button_kind(tdlib_type: str) -> str:
     name = tdlib_type.removeprefix("inlineKeyboardButtonType")
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower() if name else "unknown"
+    return _CAMEL_SPLIT_RE.sub("_", name).lower() if name else "unknown"
 
 
 def sending_state_of(message: dict[str, Any]) -> dict[str, Any] | None:
@@ -283,6 +301,21 @@ def sending_state_of(message: dict[str, Any]) -> dict[str, Any] | None:
 
 def message_record(message: dict[str, Any], *, include_raw: bool = False) -> dict[str, Any]:
     content = message.get("content") or {}
+    content_type = content.get("@type")
+    text_obj = content.get("text")
+    caption_obj = content.get("caption")
+    text_str = formatted_text(text_obj)
+    caption_str = formatted_text(caption_obj)
+    text_entities = entities_of(text_obj)
+    caption_entities = entities_of(caption_obj)
+    if content_type == "messageRichMessage":
+        text = rich_message_text(content)
+    else:
+        text = text_str or caption_str
+    entities = text_entities or caption_entities
+    links = _links_from_entities(text_str, text_entities) or _links_from_entities(
+        caption_str, caption_entities
+    )
     media = media_of(message)
     interaction = message.get("interaction_info") or {}
     album = str(message.get("media_album_id") or "0")
@@ -293,10 +326,10 @@ def message_record(message: dict[str, Any], *, include_raw: bool = False) -> dic
         "edit_date": iso_date(message.get("edit_date")),
         "sender_id": sender_of(message),
         "topic_id": topic_id_of(message),
-        "content_type": content.get("@type"),
-        "text": message_text(message),
-        "entities": message_entities(message),
-        "links": message_links(message),
+        "content_type": content_type,
+        "text": text,
+        "entities": entities,
+        "links": links,
         "media": media,
         "file_name": (media or {}).get("file_name"),
         "is_channel_post": message.get("is_channel_post"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -27,34 +28,70 @@ def download(
     registry is what decides. Granting permission here would silently survive a
     reclassification.
     """
-    result = client.call(
-        "downloadFile",
-        {"file_id": file_id, "priority": 1, "offset": 0, "limit": 0, "synchronous": True},
-        timeout=timeout,
-    )
     if not wait_for_completion:
-        return result
-    # A path is not a completed download: TDLib reports the local path while
-    # bytes are still arriving. Poll fresh file state until TDLib confirms
-    # completion, and say so plainly when the deadline passes -- returning a
-    # partial file as downloaded is how a truncated export looked complete.
-    # (This used to re-examine the same immutable first response, and break
-    # out on the mere presence of a path.)
-    deadline = time.monotonic() + timeout
-    current = result
-    while True:
-        local = (current.get("local") or {}) if isinstance(current, dict) else {}
-        if local.get("is_downloading_completed"):
-            return current
-        if time.monotonic() >= deadline:
-            raise TelegramTimeoutError(
-                f"Downloading file {file_id} did not complete within {timeout:g}s "
-                f"(is_downloading_active={local.get('is_downloading_active')}, "
-                f"is_downloading_completed={local.get('is_downloading_completed')}). "
-                "No complete file is available at the reported path."
-            )
-        time.sleep(0.2)
-        current = client.call("getFile", {"file_id": file_id}, timeout=timeout)
+        return client.call(
+            "downloadFile",
+            {"file_id": file_id, "priority": 1, "offset": 0, "limit": 0, "synchronous": True},
+            timeout=timeout,
+        )
+    # Subscribe to updateFile before starting the download so completion wakes
+    # immediately without polling getFile. Keep a bounded fallback getFile poll
+    # for cases/fakes that do not push updateFile.
+    completed_file: dict[str, Any] | None = None
+    done_event = threading.Event()
+
+    def _on_file(event: dict[str, Any]) -> None:
+        nonlocal completed_file
+        if event.get("@type") != "updateFile":
+            return
+        file_obj = event.get("file")
+        if not isinstance(file_obj, dict) or file_obj.get("id") != file_id:
+            return
+        if (file_obj.get("local") or {}).get("is_downloading_completed"):
+            completed_file = file_obj
+            done_event.set()
+
+    subscription = client.on_update(_on_file)
+    try:
+        result = client.call(
+            "downloadFile",
+            {"file_id": file_id, "priority": 1, "offset": 0, "limit": 0, "synchronous": True},
+            timeout=timeout,
+        )
+        # A path is not a completed download: TDLib reports the local path while
+        # bytes are still arriving. Wait until TDLib confirms completion, and
+        # say so plainly when the deadline passes -- returning a partial file as
+        # downloaded is how a truncated export looked complete.
+        deadline = time.monotonic() + timeout
+        current = result
+        while True:
+            local = (current.get("local") or {}) if isinstance(current, dict) else {}
+            if local.get("is_downloading_completed"):
+                return current
+            if completed_file is not None:
+                return completed_file
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TelegramTimeoutError(
+                    f"Downloading file {file_id} did not complete within {timeout:g}s "
+                    f"(is_downloading_active={local.get('is_downloading_active')}, "
+                    f"is_downloading_completed={local.get('is_downloading_completed')}). "
+                    "No complete file is available at the reported path."
+                )
+            done_event.wait(timeout=min(0.2, remaining))
+            if completed_file is not None:
+                return completed_file
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TelegramTimeoutError(
+                    f"Downloading file {file_id} did not complete within {timeout:g}s "
+                    f"(is_downloading_active={local.get('is_downloading_active')}, "
+                    f"is_downloading_completed={local.get('is_downloading_completed')}). "
+                    "No complete file is available at the reported path."
+                )
+            current = client.call("getFile", {"file_id": file_id}, timeout=max(0.1, remaining))
+    finally:
+        subscription.unsubscribe()
 
 
 def send_file(
@@ -119,13 +156,15 @@ class SendWatch:
             "updateDeleteMessages",
         }
     )
+    KINDS_NO_FILES = KINDS - {"updateFile"}
 
-    def __init__(self, client: TelegramClient) -> None:
+    def __init__(self, client: TelegramClient, *, track_files: bool = True) -> None:
+        self._kinds = self.KINDS if track_files else self.KINDS_NO_FILES
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
         self._subscription = client.on_update(self._offer)
 
     def _offer(self, event: dict[str, Any]) -> None:
-        if event.get("@type") in self.KINDS:
+        if event.get("@type") in self._kinds:
             self._events.put(event)
 
     def next(self, timeout: float) -> dict[str, Any] | None:
@@ -282,6 +321,7 @@ def send_and_wait(
     send: Callable[[], dict[str, Any]],
     *,
     timeout: float,
+    track_files: bool = True,
 ) -> dict[str, Any]:
     """Make a send and wait for how it ends: `status` sent, failed or pending.
 
@@ -290,7 +330,7 @@ def send_and_wait(
     abandons the send. `send` is the sendMessage call; the watch is open before
     it is made. For `timeout`, see wait_for_send.
     """
-    with SendWatch(client) as watch:
+    with SendWatch(client, track_files=track_files) as watch:
         pending = send()
         message = pending.get("message") or pending
         return wait_for_send(
@@ -298,7 +338,7 @@ def send_and_wait(
             int(message.get("id") or 0),
             chat_id,
             timeout=timeout,
-            file_id=uploaded_file_id(pending),
+            file_id=uploaded_file_id(pending) if track_files else None,
             watch=watch,
         )
 

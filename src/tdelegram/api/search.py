@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterator
 from typing import Any
 
@@ -10,7 +11,9 @@ from tdelegram.api.chats import resolve_id
 from tdelegram.api.users import SenderNames
 from tdelegram.client import TelegramClient
 from tdelegram.dates import parse_date
-from tdelegram.paging import paginate, search_pages
+from tdelegram.paging import paginate_pages, search_pages
+
+_GLOBAL_SEEN_LIMIT = 10_000
 
 
 def search_messages(
@@ -73,7 +76,7 @@ def iter_global_search(
         params["max_date"] = until_ts
     names = SenderNames(client)
     offset = ""
-    seen: set[tuple[Any, Any]] = set()
+    seen: OrderedDict[tuple[Any, Any], None] = OrderedDict()
     yielded = 0
     while True:
         result = client.call("searchMessages", {**params, "offset": offset})
@@ -84,10 +87,15 @@ def iter_global_search(
         for m in messages:
             key = (m.get("chat_id"), m.get("id"))
             if key not in seen:
-                seen.add(key)
+                seen[key] = None
+                while len(seen) > _GLOBAL_SEEN_LIMIT:
+                    seen.popitem(last=False)
                 fresh.append(m)
         if not fresh:
             return
+        if maximum is not None:
+            fresh = fresh[: maximum - yielded]
+        names.prefetch(fresh)
         for message in fresh:
             yield names.label(normalize.message_record(message))
             yielded += 1
@@ -113,5 +121,7 @@ def iter_chat_search(
     fetch = search_pages(
         client, resolve_id(client, chat_ref), query, sender_id=sender_id, topic_id=topic_id
     )
-    for message in paginate(fetch, maximum=maximum):
-        yield names.label(normalize.message_record(message))
+    for page in paginate_pages(fetch, maximum=maximum):
+        names.prefetch(page)
+        for message in page:
+            yield names.label(normalize.message_record(message))

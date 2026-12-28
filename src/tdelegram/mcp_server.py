@@ -242,6 +242,29 @@ class ClientSession:
             return result
 
         client.call = guarded  # type: ignore[method-assign]
+        original_batch = getattr(client, "call_batch", None)
+        if callable(original_batch):
+
+            def guarded_batch(requests: Any, **kwargs: Any) -> Any:
+                try:
+                    return original_batch(requests, **kwargs)
+                except AuthError:
+                    self.invalidate(client)
+                    raise
+
+            client.call_batch = guarded_batch  # type: ignore[method-assign]
+
+        original_batch_tolerant = getattr(client, "call_batch_tolerant", None)
+        if callable(original_batch_tolerant):
+
+            def guarded_batch_tolerant(requests: Any, **kwargs: Any) -> Any:
+                try:
+                    return original_batch_tolerant(requests, **kwargs)
+                except AuthError:
+                    self.invalidate(client)
+                    raise
+
+            client.call_batch_tolerant = guarded_batch_tolerant  # type: ignore[method-assign]
 
     def invalidate(self, client: TelegramClient | None = None) -> None:
         """Release the cached client; the next tool call reopens (or reports)."""
@@ -258,7 +281,7 @@ class ClientSession:
 
 
 def _result(payload: dict[str, Any], *, is_error: bool = False) -> CallToolResult:
-    text = json.dumps(payload, ensure_ascii=False, default=str)
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
     if len(text) > MAX_RESULT_CHARS:
         payload = {
             "truncated": True,
@@ -266,7 +289,7 @@ def _result(payload: dict[str, Any], *, is_error: bool = False) -> CallToolResul
             "note": "The result is too large to return whole. Narrow the request.",
             "head": text[:HEAD_CHARS],
         }
-        text = json.dumps(payload, ensure_ascii=False)
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
         structured_content=payload,
@@ -528,15 +551,29 @@ def _register_reads(server: MCPServer, session: ClientSession) -> None:
 
         def work() -> dict[str, Any]:
             client = session.client()
-            records = list(
-                inbox_api.iter_unread(
-                    client,
-                    scope=scope,
-                    chats=chat_count,
-                    per_chat=each,
-                    include_muted=include_muted,
-                )
+            names = users_api.SenderNames(client)
+            records: list[dict[str, Any]] = []
+            truncated_chats = False
+            unread_iter = inbox_api.unread_chats(
+                client,
+                scope=scope,
+                include_muted=include_muted,
+                maximum=chat_count + 1,
             )
+            try:
+                for index, chat in enumerate(unread_iter):
+                    if index >= chat_count:
+                        truncated_chats = True
+                        break
+                    records.extend(
+                        inbox_api.iter_unread_for_chat(
+                            client, chat, per_chat=each, names=names
+                        )
+                    )
+            finally:
+                close = getattr(unread_iter, "close", None)
+                if close is not None:
+                    close()
             # Truncation judged against what the caps actually hid, not
             # against the record count: a result exactly at the cap was
             # reported truncated=false even when chats had more unread than
@@ -548,15 +585,6 @@ def _register_reads(server: MCPServer, session: ClientSession) -> None:
                 shown.get(record.get("chat_id"), 0) < int(record.get("chat_unread_count") or 0)
                 for record in records
             )
-            truncated_chats = False
-            if len(shown) >= chat_count:
-                probe = inbox_api.unread_chats(
-                    client,
-                    scope=scope,
-                    include_muted=include_muted,
-                    maximum=chat_count + 1,
-                )
-                truncated_chats = sum(1 for _ in probe) > chat_count
             return {
                 "items": records,
                 "count": len(records),
@@ -635,7 +663,9 @@ def _register_reads(server: MCPServer, session: ClientSession) -> None:
     def list_contacts(limit: int = DEFAULT_LIMIT) -> CallToolResult:
         """The account's contacts, as user records."""
         n = _limit(limit)
-        return respond(lambda: _page(contacts_api.iter_contacts(session.client()), n))
+        return respond(
+            lambda: _page(contacts_api.iter_contacts(session.client(), maximum=n + 1), n)
+        )
 
     @server.tool(annotations=READ)
     def list_topics(chat: str, limit: int = DEFAULT_LIMIT) -> CallToolResult:

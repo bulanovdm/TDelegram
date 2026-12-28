@@ -5,12 +5,16 @@ from __future__ import annotations
 import queue
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from typing import Any
 
 from tdelegram import normalize
 from tdelegram.client import TelegramClient
 from tdelegram.errors import TelegramError
+
+_SEEN_CACHE_SIZE = 4096
+_TITLE_CACHE_SIZE = 512
 
 
 class MessageWatch:
@@ -25,7 +29,7 @@ class MessageWatch:
 
     def __init__(self, client: TelegramClient) -> None:
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
-        self._seen: set[tuple[Any, Any]] = set()
+        self._seen: OrderedDict[tuple[Any, Any], None] = OrderedDict()
         self._subscription = client.on_update(self._offer)
 
     def _offer(self, event: dict[str, Any]) -> None:
@@ -35,7 +39,9 @@ class MessageWatch:
         key = (message.get("chat_id"), message.get("id"))
         if key in self._seen:
             return
-        self._seen.add(key)
+        self._seen[key] = None
+        while len(self._seen) > _SEEN_CACHE_SIZE:
+            self._seen.popitem(last=False)
         self._events.put(event)
 
     def seed_from_shared_queue(self, client: TelegramClient) -> None:
@@ -65,8 +71,6 @@ class MessageWatch:
 
 
 def follow(client: TelegramClient, *, timeout: float = 3600.0) -> Iterator[dict[str, Any]]:
-    import time
-
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         event = client.next_update(timeout=1.0)
@@ -117,7 +121,7 @@ def watch_messages(
     regex = re.compile(pattern, re.IGNORECASE) if pattern else None
     folded = [term.casefold() for term in terms or []]
     names = SenderNames(client)
-    titles: dict[int, str | None] = {}
+    titles: OrderedDict[int, str | None] = OrderedDict()
     deadline = None if timeout is None else time.monotonic() + timeout
     opened: list[int] = []
     matched = 0
@@ -149,17 +153,26 @@ def watch_messages(
             if sender_id is not None and sender != sender_id:
                 continue
             text = normalize.message_text(message)
-            if folded and not any(term in text.casefold() for term in folded):
-                continue
+            if folded:
+                text_folded = text.casefold()
+                if not any(term in text_folded for term in folded):
+                    continue
             if regex is not None and not regex.search(text):
                 continue
             record = names.label(normalize.message_record(message))
-            if isinstance(chat_id, int) and chat_id not in titles:
-                try:
-                    titles[chat_id] = client.call("getChat", {"chat_id": chat_id}).get("title")
-                except TelegramError:
-                    titles[chat_id] = None
-            record["chat_title"] = titles.get(chat_id) if isinstance(chat_id, int) else None
+            if isinstance(chat_id, int):
+                if chat_id in titles:
+                    titles.move_to_end(chat_id)
+                else:
+                    try:
+                        titles[chat_id] = client.call("getChat", {"chat_id": chat_id}).get("title")
+                    except TelegramError:
+                        titles[chat_id] = None
+                    while len(titles) > _TITLE_CACHE_SIZE:
+                        titles.popitem(last=False)
+                record["chat_title"] = titles[chat_id]
+            else:
+                record["chat_title"] = None
             yield record
             matched += 1
             if count is not None and matched >= count:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -71,6 +73,13 @@ class DestructiveConfirmationRequired(ConfirmationRequired):
         super().__init__(method, "destructive", preview)
 
 
+_RETRY_PATTERNS = (
+    re.compile(r"(?:flood|slowmode)[_\s]+wait[_\s]+(\d+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(r"retry[_\s]+after[_\s]*(\d+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(r"wait[_\s]+(\d+(?:\.\d+)?)", re.IGNORECASE),
+)
+
+
 def parse_retry_after(message: str) -> int:
     """Extract retry seconds from a FLOOD_WAIT / SLOWMODE_WAIT message.
 
@@ -81,16 +90,8 @@ def parse_retry_after(message: str) -> int:
     Fractional waits round up: retrying early is what gets an account
     rate-limited harder.
     """
-    import math
-    import re
-
-    patterns = (
-        r"(?:flood|slowmode)[_\s]+wait[_\s]+(\d+(?:\.\d+)?)",
-        r"retry[_\s]+after[_\s]*(\d+(?:\.\d+)?)",
-        r"wait[_\s]+(\d+(?:\.\d+)?)",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, message, re.IGNORECASE)
+    for pattern in _RETRY_PATTERNS:
+        match = pattern.search(message)
         if match:
             return math.ceil(float(match.group(1)))
     return 0

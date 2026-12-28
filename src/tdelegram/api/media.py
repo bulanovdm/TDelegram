@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import queue
+import time
 from pathlib import Path
 from typing import Any
 
+from tdelegram import normalize
 from tdelegram.api.chats import resolve_id
 from tdelegram.client import TelegramClient
-from tdelegram.errors import TelegramError
+from tdelegram.errors import TelegramError, TelegramTimeoutError
 from tdelegram.files import download as _download
 from tdelegram.files import send_and_wait, unsent_in_chat
 from tdelegram.files import send_file as _send_file
+
+
+def _get_message_media(client: TelegramClient, chat_id: int, message_id: int) -> dict[str, Any]:
+    message = client.call("getMessage", {"chat_id": chat_id, "message_id": message_id})
+    return normalize.media_of(message) or {}
 
 
 def download(client: TelegramClient, file_id: int, *, timeout: float = 300.0) -> dict[str, Any]:
@@ -18,12 +26,11 @@ def download(client: TelegramClient, file_id: int, *, timeout: float = 300.0) ->
 
 
 def download_message_file(
-    client: TelegramClient, chat_ref: str, message_id: int, *, timeout: float = 300.0
+    client: TelegramClient, chat_ref: str | int, message_id: int, *, timeout: float = 300.0
 ) -> dict[str, Any]:
     """Download the file a message carries, whatever kind of media it is."""
-    from tdelegram.api.messages import get
-
-    media = get(client, chat_ref, message_id).get("media") or {}
+    chat_id = resolve_id(client, chat_ref)
+    media = _get_message_media(client, chat_id, message_id)
     file_id = media.get("file_id")
     if not isinstance(file_id, int):
         raise ValueError(f"Message {message_id} has no downloadable file.")
@@ -32,7 +39,7 @@ def download_message_file(
 
 def upload(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     path: str | Path,
     *,
     caption: str = "",
@@ -63,7 +70,7 @@ def upload(
     return send_and_wait(client, chat_id, send, timeout=timeout)
 
 
-def unsent(client: TelegramClient, chat_ref: str) -> list[dict[str, Any]]:
+def unsent(client: TelegramClient, chat_ref: str | int) -> list[dict[str, Any]]:
     """Earlier sends to a chat that never went out, for a caller about to send again.
 
     TDLib starts such a send again itself the next time it runs, so the same file
@@ -175,7 +182,7 @@ def send_sticker(
 
 def transcribe(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     message_id: int,
     *,
     allow_write: bool = False,
@@ -188,40 +195,56 @@ def transcribe(
     the account's quota -- a few a week without Premium -- and the text arrives
     later, as an update, which this waits for.
     """
-    import time
-
-    from tdelegram.api.messages import get
-    from tdelegram.errors import TelegramError, TelegramTimeoutError
-
     chat_id = resolve_id(client, chat_ref)
-    media = get(client, str(chat_id), message_id).get("media") or {}
+    media = _get_message_media(client, chat_id, message_id)
     if media.get("kind") not in ("voice_note", "video_note"):
         raise ValueError(f"Message {message_id} is not a voice or video message.")
     found = {"chat_id": chat_id, "message_id": message_id}
     if media.get("transcript") is not None:
         return {**found, "transcript": media["transcript"], "cached": True}
-    client.call(
-        "recognizeSpeech", {"chat_id": chat_id, "message_id": message_id}, allow_write=allow_write
-    )
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        event = client.next_update(timeout=0.5)
-        if not event or event.get("@type") != "updateMessageContent":
-            continue
-        if event.get("chat_id") != chat_id or event.get("message_id") != message_id:
-            continue
-        content = event.get("new_content") or {}
-        holder = content.get("voice_note") or content.get("video_note") or {}
-        result = holder.get("speech_recognition_result") or {}
-        if result.get("@type") == "speechRecognitionResultText":
-            trial = client.latest_update("updateSpeechRecognitionTrial") or {}
-            left = trial.get("left_count")
-            return {**found, "transcript": result.get("text"), "cached": False, "free_left": left}
-        if result.get("@type") == "speechRecognitionResultError":
-            error = result.get("error") or {}
-            raise TelegramError(
-                int(error.get("code") or 400),
-                str(error.get("message") or "speech recognition failed"),
-                "recognizeSpeech",
-            )
-    raise TelegramTimeoutError(f"No transcript arrived within {timeout:g}s.")
+
+    events: queue.Queue[dict[str, Any]] = queue.Queue()
+
+    def _on_content(event: dict[str, Any]) -> None:
+        if (
+            event.get("@type") == "updateMessageContent"
+            and event.get("chat_id") == chat_id
+            and event.get("message_id") == message_id
+        ):
+            events.put(event)
+
+    subscription = client.on_update(_on_content)
+    try:
+        client.call(
+            "recognizeSpeech",
+            {"chat_id": chat_id, "message_id": message_id},
+            allow_write=allow_write,
+        )
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                event = events.get(timeout=min(0.5, remaining))
+            except queue.Empty:
+                continue
+            content = event.get("new_content") or {}
+            holder = content.get("voice_note") or content.get("video_note") or {}
+            result = holder.get("speech_recognition_result") or {}
+            if result.get("@type") == "speechRecognitionResultText":
+                trial = client.latest_update("updateSpeechRecognitionTrial") or {}
+                left = trial.get("left_count")
+                return {
+                    **found,
+                    "transcript": result.get("text"),
+                    "cached": False,
+                    "free_left": left,
+                }
+            if result.get("@type") == "speechRecognitionResultError":
+                error = result.get("error") or {}
+                raise TelegramError(
+                    int(error.get("code") or 400),
+                    str(error.get("message") or "speech recognition failed"),
+                    "recognizeSpeech",
+                )
+        raise TelegramTimeoutError(f"No transcript arrived within {timeout:g}s.")
+    finally:
+        subscription.unsubscribe()

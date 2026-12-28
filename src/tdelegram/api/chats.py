@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -9,6 +10,8 @@ from tdelegram import normalize
 from tdelegram.client import TelegramClient
 from tdelegram.errors import TelegramError
 from tdelegram.paging import paginate
+
+_INT_RE = re.compile(r"-?\d+")
 
 
 def chat_list_object(scope: str) -> dict[str, str]:
@@ -66,9 +69,7 @@ def resolve(client: TelegramClient, chat_ref: str | int) -> dict[str, Any]:
         if not isinstance(own_id, int):
             raise ValueError("Could not determine the current account's user id.")
         return client.call("getChat", {"chat_id": own_id})
-    import re
-
-    if re.fullmatch(r"-?\d+", value):
+    if _INT_RE.fullmatch(value):
         return client.call("getChat", {"chat_id": int(value)})
     return client.call("searchPublicChat", {"username": value})
 
@@ -81,24 +82,50 @@ def resolve_id(client: TelegramClient, chat_ref: str | int) -> int:
     return cid
 
 
+def _detail_request(chat: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    chat_type = chat.get("type") or {}
+    kind = chat_type.get("@type")
+    if kind == "chatTypeSupergroup":
+        return ("getSupergroup", {"supergroup_id": chat_type.get("supergroup_id")})
+    if kind == "chatTypeBasicGroup":
+        return ("getBasicGroup", {"basic_group_id": chat_type.get("basic_group_id")})
+    if kind in ("chatTypePrivate", "chatTypeSecret"):
+        return ("getUser", {"user_id": chat_type.get("user_id")})
+    return None
+
+
 def detail_of(client: TelegramClient, chat: dict[str, Any]) -> dict[str, Any] | None:
     """The user, supergroup or basic group behind a chat.
 
     That is where TDLib keeps usernames, member counts and the forum flag; the
     chat object has none of them.
     """
-    chat_type = chat.get("type") or {}
-    kind = chat_type.get("@type")
+    req = _detail_request(chat)
+    if req is None:
+        return None
+    method, params = req
     try:
-        if kind == "chatTypeSupergroup":
-            return client.call("getSupergroup", {"supergroup_id": chat_type.get("supergroup_id")})
-        if kind == "chatTypeBasicGroup":
-            return client.call("getBasicGroup", {"basic_group_id": chat_type.get("basic_group_id")})
-        if kind in ("chatTypePrivate", "chatTypeSecret"):
-            return client.call("getUser", {"user_id": chat_type.get("user_id")})
+        return client.call(method, params)
     except TelegramError:
         return None
-    return None
+
+
+def _details_for_chats(
+    client: TelegramClient, chats: list[dict[str, Any]]
+) -> list[dict[str, Any] | None]:
+    details: list[dict[str, Any] | None] = [None] * len(chats)
+    indices: list[int] = []
+    requests: list[tuple[str, dict[str, Any] | None]] = []
+    for idx, chat in enumerate(chats):
+        req = _detail_request(chat)
+        if req is not None:
+            indices.append(idx)
+            requests.append(req)
+    if requests:
+        fetched = client.call_batch_tolerant(requests)
+        for idx, item in zip(indices, fetched, strict=True):
+            details[idx] = item
+    return details
 
 
 def info(client: TelegramClient, chat_ref: str, *, include_raw: bool = False) -> dict[str, Any]:
@@ -118,23 +145,55 @@ def iter_list(
     scopes = ("main", "archive") if scope == "all" else (scope,)
     seen: set[int] = set()
     yielded = 0
+    max_chunk = client.read_concurrency
+
+    def _emit_chunk(current: str, chunk: list[int]) -> Iterator[dict[str, Any]]:
+        nonlocal yielded
+        fetched = client.call_batch([("getChat", {"chat_id": cid}) for cid in chunk])
+        matched = (
+            [c for c in fetched if c.get("unread_count") or c.get("is_marked_as_unread")]
+            if unread_only
+            else fetched
+        )
+        if maximum is not None:
+            matched = matched[: maximum - yielded]
+        for chat, detail in zip(matched, _details_for_chats(client, matched), strict=True):
+            record = normalize.chat_record(chat, detail=detail)
+            record["chat_list"] = current
+            yield record
+            yielded += 1
+            if maximum is not None and yielded >= maximum:
+                return
+
     for current in scopes:
         # getChats returns a prefix of at most 1000, so both paths walk it
         # with a doubling prefix (iter_chat_ids) -- a single 1000-call here
         # silently truncated accounts with more chats than that.
-        first = 1000 if maximum is None else min(1000, maximum)
-        listed = iter_chat_ids(client, current, first=first)
-        for chat_id in listed:
+        # For unread scans, start at 1000 so a small --limit doesn't thrash
+        # doubling prefixes (e.g. 2, 4, 8, 16, ...).
+        first = 1000 if (maximum is None or unread_only) else min(1000, maximum)
+        window = min(4, max_chunk) if unread_only else max_chunk
+        chunk: list[int] = []
+        for chat_id in iter_chat_ids(client, current, first=first):
             if not isinstance(chat_id, int) or chat_id in seen:
                 continue
             seen.add(chat_id)
-            chat = client.call("getChat", {"chat_id": chat_id})
-            if unread_only and not (chat.get("unread_count") or chat.get("is_marked_as_unread")):
+            chunk.append(chat_id)
+            target = (
+                window
+                if (unread_only or maximum is None)
+                else min(max_chunk, maximum - yielded)
+            )
+            if len(chunk) < target:
                 continue
-            record = normalize.chat_record(chat, detail=detail_of(client, chat))
-            record["chat_list"] = current
-            yield record
-            yielded += 1
+            yield from _emit_chunk(current, chunk)
+            chunk = []
+            if maximum is not None and yielded >= maximum:
+                return
+            if unread_only:
+                window = min(max_chunk, window * 2)
+        if chunk:
+            yield from _emit_chunk(current, chunk)
             if maximum is not None and yielded >= maximum:
                 return
 

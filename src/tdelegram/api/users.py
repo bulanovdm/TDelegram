@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
 from typing import Any
 
 from tdelegram import normalize
@@ -27,6 +28,54 @@ class SenderNames:
         self._client = client
         self._cache: OrderedDict[tuple[Any, Any], str | None] = OrderedDict()
 
+    def _store(self, key: tuple[Any, Any], value: str | None) -> None:
+        self._cache[key] = value
+        self._cache.move_to_end(key)
+        while len(self._cache) > SENDER_CACHE_SIZE:
+            self._cache.popitem(last=False)
+
+    def seed_chat(self, chat_id: int, title: str | None) -> None:
+        """Pre-populate a chat's display title so posts from it avoid a getChat RPC."""
+        self._store(("messageSenderChat", chat_id), str(title) if title else None)
+
+    def prefetch(self, messages: Iterable[dict[str, Any]]) -> None:
+        """Resolve all uncached senders across `messages` in one pipelined batch."""
+        missing_keys: list[tuple[Any, Any]] = []
+        missing_set: set[tuple[Any, Any]] = set()
+        requests: list[tuple[str, dict[str, Any] | None]] = []
+        for message in messages:
+            sender = message.get("sender_id")
+            if not isinstance(sender, dict):
+                continue
+            kind = sender.get("@type")
+            if kind == "messageSenderUser":
+                ident = sender.get("user_id")
+                key = (kind, ident)
+                if key in self._cache or key in missing_set:
+                    continue
+                missing_set.add(key)
+                missing_keys.append(key)
+                requests.append(("getUser", {"user_id": ident}))
+            elif kind == "messageSenderChat":
+                ident = sender.get("chat_id")
+                key = (kind, ident)
+                if key in self._cache or key in missing_set:
+                    continue
+                missing_set.add(key)
+                missing_keys.append(key)
+                requests.append(("getChat", {"chat_id": ident}))
+        if not requests:
+            return
+        results = self._client.call_batch_tolerant(requests)
+        for key, res in zip(missing_keys, results, strict=True):
+            if res is None:
+                value: str | None = None
+            elif key[0] == "messageSenderUser":
+                value = normalize.display_name(res)
+            else:
+                value = str(res["title"]) if res.get("title") else None
+            self._store(key, value)
+
     def __call__(self, sender: dict[str, Any] | None) -> str | None:
         if not sender:
             return None
@@ -36,9 +85,7 @@ class SenderNames:
             self._cache.move_to_end(key)
             return self._cache[key]
         value = self._lookup(sender)
-        self._cache[key] = value
-        while len(self._cache) > SENDER_CACHE_SIZE:
-            self._cache.popitem(last=False)
+        self._store(key, value)
         return value
 
     def _lookup(self, sender: dict[str, Any]) -> str | None:

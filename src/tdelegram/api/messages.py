@@ -11,11 +11,11 @@ from tdelegram.client import TelegramClient
 from tdelegram.dates import parse_date
 from tdelegram.entities import parse_entities
 from tdelegram.files import confirmed_message, send_and_wait
-from tdelegram.paging import history_pages, paginate
+from tdelegram.paging import history_pages, paginate, paginate_pages
 
 
 def get(
-    client: TelegramClient, chat_ref: str, message_id: int, *, include_raw: bool = False
+    client: TelegramClient, chat_ref: str | int, message_id: int, *, include_raw: bool = False
 ) -> dict[str, Any]:
     """Fetch one message as a normalized record.
 
@@ -33,7 +33,7 @@ def get(
 
 def iter_history(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     *,
     maximum: int | None = None,
     since: str | int | None = None,
@@ -43,7 +43,6 @@ def iter_history(
     contains: list[str] | None = None,
     include_raw: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    from tdelegram.api.topics import topic_object
     from tdelegram.api.users import SenderNames
 
     if maximum is not None and maximum <= 0:
@@ -59,39 +58,49 @@ def iter_history(
         if isinstance(until, int)
         else parse_date(until if isinstance(until, str) else None, end_of_day=True)
     )
-    _ = topic_object(topic_id, "forum")
     # Forum topics page through getForumTopicHistory server-side instead of
     # scanning the whole chat and filtering here (the filter below stays as
     # a belt to that braces).
     _fetch = history_pages(client, chat_id, topic_id=topic_id)
+    contains_folded = [term.casefold() for term in contains] if contains else None
+    topic_id_of = normalize.topic_id_of
 
     def _stop(item: dict[str, Any]) -> bool:
         ts = item.get("date")
         return isinstance(ts, int) and since_ts is not None and ts < since_ts
 
     yielded = 0
-    for message in paginate(_fetch, maximum=None, stop_when=_stop):
-        if sender_id is not None and (message.get("sender_id") or {}).get("user_id") != sender_id:
-            continue
-        if topic_id is not None:
-            from tdelegram.normalize import topic_id_of
-
-            if topic_id_of(message) != topic_id:
+    for page in paginate_pages(_fetch, maximum=None, stop_when=_stop):
+        matched: list[dict[str, Any]] = []
+        for message in page:
+            if (
+                sender_id is not None
+                and (message.get("sender_id") or {}).get("user_id") != sender_id
+            ):
                 continue
-        ts = message.get("date")
-        if isinstance(ts, int):
-            if until_ts is not None and ts > until_ts:
+            if topic_id is not None and topic_id_of(message) != topic_id:
                 continue
-        text = normalize.message_text(message).casefold()
-        if contains and any(term.casefold() not in text for term in contains):
+            ts = message.get("date")
+            if isinstance(ts, int) and until_ts is not None and ts > until_ts:
+                continue
+            if contains_folded:
+                text = normalize.message_text(message).casefold()
+                if any(term not in text for term in contains_folded):
+                    continue
+            matched.append(message)
+            if maximum is not None and yielded + len(matched) >= maximum:
+                break
+        if not matched:
             continue
-        yield names.label(normalize.message_record(message, include_raw=include_raw))
-        yielded += 1
-        if maximum is not None and yielded >= maximum:
-            return
+        names.prefetch(matched)
+        for message in matched:
+            yield names.label(normalize.message_record(message, include_raw=include_raw))
+            yielded += 1
+            if maximum is not None and yielded >= maximum:
+                return
 
 
-def history(client: TelegramClient, chat_ref: str, **kwargs: Any) -> list[dict[str, Any]]:
+def history(client: TelegramClient, chat_ref: str | int, **kwargs: Any) -> list[dict[str, Any]]:
     return list(iter_history(client, chat_ref, **kwargs))
 
 
@@ -166,7 +175,9 @@ def send(
 
     if not wait:
         return make()
-    return confirmed_message(send_and_wait(client, chat_id, make, timeout=timeout), timeout=timeout)
+    return confirmed_message(
+        send_and_wait(client, chat_id, make, timeout=timeout, track_files=False), timeout=timeout
+    )
 
 
 def reply(
@@ -233,10 +244,15 @@ def check_delete_only_for_self(
             "This chat cannot be deleted only for the current user; "
             "a local-only deletion would not stay local. Refusing."
         )
-    for message_id in message_ids:
-        props = client.call(
-            "getMessageProperties", {"chat_id": chat_id, "message_id": message_id}
-        )
+    if not message_ids:
+        return
+    props_list = client.call_batch(
+        [
+            ("getMessageProperties", {"chat_id": chat_id, "message_id": message_id})
+            for message_id in message_ids
+        ]
+    )
+    for message_id, props in zip(message_ids, props_list, strict=True):
         if props.get("can_be_deleted_only_for_self") is not True:
             raise ValueError(
                 f"Message {message_id} cannot be deleted only for the current "
@@ -268,7 +284,7 @@ def delete(
 
 def iter_own_messages(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     *,
     since: str | int | None = None,
     until: str | int | None = None,
@@ -406,7 +422,7 @@ def forward(
     }
     if not wait:
         return client.call("forwardMessages", params, allow_write=allow_write)
-    with SendWatch(client) as watch:
+    with SendWatch(client, track_files=False) as watch:
         result = client.call("forwardMessages", params, allow_write=allow_write)
         pending = result.get("messages")
         if not isinstance(pending, list):
@@ -472,7 +488,7 @@ def pin(
 
 def unpin(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     message_id: int | None = None,
     *,
     allow_write: bool = False,
@@ -496,7 +512,7 @@ def unpin(
     )
 
 
-def link(client: TelegramClient, chat_ref: str, message_id: int) -> dict[str, Any]:
+def link(client: TelegramClient, chat_ref: str | int, message_id: int) -> dict[str, Any]:
     return client.call(
         "getMessageLink",
         {"chat_id": resolve_id(client, chat_ref), "message_id": message_id},

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes.util
 import os
 import platform
 from dataclasses import dataclass, field
@@ -48,6 +47,8 @@ def discover_library(explicit: str = "", config_value: str = "") -> str:
     for candidate in (explicit, os.environ.get("TDELEGRAM_TDJSON", ""), config_value):
         if candidate and Path(candidate).expanduser().exists():
             return str(Path(candidate).expanduser().resolve())
+    import ctypes.util
+
     found = ctypes.util.find_library("tdjson")
     if found:
         return found

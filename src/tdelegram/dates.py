@@ -12,7 +12,7 @@ def parse_date(value: str | None, *, end_of_day: bool = False) -> int | None:
     if not value:
         return None
     text = value.strip().lower()
-    match = re.fullmatch(r"\d+(?:\.\d+)?[hdw]", text)
+    match = _RELATIVE_RE.fullmatch(text)
     if match:
         amount = float(text[:-1])
         unit = text[-1]

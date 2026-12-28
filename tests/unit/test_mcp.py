@@ -1034,3 +1034,40 @@ def test_numeric_string_spending_requires_destructive_policy(world, client) -> N
     result = call(server_for(client, WRITES), "tdelegram_call", request=request, confirm=True)
     assert result.is_error and payload(result)["error"]["code"] == 403
     assert "sendMessage" not in sent(world)
+
+
+def test_get_unread_scans_chat_list_once_when_truncated(
+    transport: FakeTransport, client: TelegramClient
+) -> None:
+    _script_unread(transport)
+    server = server_for(client)
+    capped = payload(call(server, "get_unread", chats=1, per_chat=2))
+    assert capped["truncated_chats"] is True
+    assert sent(transport).count("getChats") == 1
+
+
+def test_a_401_in_call_batch_invalidates_the_cached_client(
+    transport: FakeTransport, client: TelegramClient
+) -> None:
+    transport.add_simple_response("getChats", {"@type": "chats", "chat_ids": [42, 43]})
+    transport.add_simple_response(
+        "getChat", {"@type": "error", "code": 401, "message": "AUTH_KEY_UNREGISTERED"}
+    )
+    opened: list[int] = []
+    released: list[int] = []
+
+    def opener(ctx: Ctx) -> Any:
+        opened.append(1)
+        if len(opened) == 1:
+            return client, lambda: released.append(1)
+        raise NotAuthorized(
+            {"@type": "authorizationStateWaitPhoneNumber", "needs": "a phone number"}
+        )
+
+    server = build_server(ClientSession(Ctx(), opener=opener), READ_ONLY)
+    failed = call(server, "list_chats", limit=2)
+    assert failed.is_error and payload(failed)["error"]["code"] == 401
+    assert released == [1]
+    assert payload(call(server, "auth_status"))["authorized"] is False
+    assert len(opened) == 2
+

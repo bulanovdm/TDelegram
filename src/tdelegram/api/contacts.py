@@ -13,12 +13,23 @@ def list_contacts(client: TelegramClient) -> dict[str, Any]:
     return client.call("getContacts", {})
 
 
-def iter_contacts(client: TelegramClient) -> Iterator[dict[str, Any]]:
+def iter_contacts(
+    client: TelegramClient, *, maximum: int | None = None
+) -> Iterator[dict[str, Any]]:
     """The account's contacts as user records -- names and usernames, not bare ids."""
-    from tdelegram.api.users import get_user
+    from tdelegram import normalize
 
-    for user_id in list_contacts(client).get("user_ids") or []:
-        yield get_user(client, int(user_id))
+    if maximum is not None and maximum <= 0:
+        raise ValueError(f"maximum must be positive, got {maximum!r}.")
+    user_ids = list_contacts(client).get("user_ids") or []
+    if maximum is not None:
+        user_ids = user_ids[:maximum]
+    step = client.read_concurrency
+    for start in range(0, len(user_ids), step):
+        chunk = user_ids[start : start + step]
+        users = client.call_batch([("getUser", {"user_id": int(uid)}) for uid in chunk])
+        for user in users:
+            yield normalize.user_record(user)
 
 
 def add_contact(

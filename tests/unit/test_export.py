@@ -347,3 +347,50 @@ def test_nonpositive_export_limit_does_not_touch_the_destination(client, tmp_pat
     with pytest.raises(ValueError, match="positive"):
         export.export_chat(client, "archive", destination, maximum=0)
     assert not destination.exists()
+
+
+def test_media_prefetch_downloads_only_eligible_in_range_files(
+    client: TelegramClient, transport: FakeTransport, tmp_path: Path
+) -> None:
+    history = History(transport, 0)
+    cached: dict[int, Path] = {}
+    for mid in range(1, 7):
+        fid = 100 + mid
+        p = tmp_path / f"f{fid}.bin"
+        p.write_bytes(f"data-{fid}".encode())
+        cached[fid] = p
+        history.add(
+            mid,
+            content={
+                "@type": "messageDocument",
+                "document": {"file_name": f"d{mid}.bin", "document": {"id": fid}},
+            },
+            can_be_saved=(mid != 5),
+        )
+    transport.add_response(
+        lambda r: r.get("@type") == "downloadFile",
+        lambda r: {
+            "@type": "file",
+            "id": r["file_id"],
+            "local": {
+                "path": str(cached[r["file_id"]]),
+                "is_downloading_completed": True,
+            },
+        },
+    )
+    out = tmp_path / "export"
+    summary = export.export_chat(client, "archive", out, media=True, maximum=3, media_prefetch=4)
+    assert summary["written"] == 3 and summary["media_saved"] == 2
+    assert summary["media_skipped"] == 1
+    requested_fids = sorted(
+        req["file_id"] for _, req in transport.sent if req.get("@type") == "downloadFile"
+    )
+    # Newest 3 messages are ids 6, 5, 4 -> fids 106, 105 (can_be_saved=False skipped), 104.
+    assert requested_fids == [104, 106]
+    # Also ensure resumed export writes compact JSONL and downloads remaining files.
+    resumed = export.export_chat(client, "archive", out, media=True, media_prefetch=4)
+    assert resumed["written"] == 3 and resumed["media_saved"] == 3
+    assert resumed["media_skipped"] == 0
+    first_line = (out / export.MESSAGES).read_text(encoding="utf-8").splitlines()[0]
+    assert ": " not in first_line
+

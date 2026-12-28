@@ -149,3 +149,44 @@ def test_flood_wait_beyond_the_total_budget_raises(
             tight.call("getMe", {})
     finally:
         tight.close()
+
+
+def test_close_does_not_drain_backlog_queue(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    """Event-driven close() wakes on authorizationStateClosed without draining 1000 items."""
+    for i in range(1000):
+        transport.add_update({"@type": "updateNewMessage", "n": i}, client_id=client.client_id)
+    deadline = time.monotonic() + 2.0
+    while client._subscriber.queue.qsize() < 1000 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    started = time.monotonic()
+    client.close()
+    assert time.monotonic() - started < 0.8
+
+
+def test_wait_for_latest_update_wakes_immediately_and_times_out(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    assert client.wait_for_latest_update("updateChatFolders", 0.05) is None
+    timer = threading.Timer(
+        0.1,
+        transport.add_update,
+        [{"@type": "updateChatFolders", "chat_folders": []}],
+    )
+    timer.start()
+    try:
+        started = time.monotonic()
+        event = client.wait_for_latest_update("updateChatFolders", 5.0)
+        assert event is not None and event["@type"] == "updateChatFolders"
+        assert time.monotonic() - started < 2.0
+        # Subsequent call returns cached value immediately.
+        assert client.wait_for_latest_update("updateChatFolders", 0.01) is event
+    finally:
+        timer.cancel()
+
+
+def test_invalid_read_concurrency_rejected(transport: FakeTransport) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        TelegramClient(transport, read_concurrency=0)
+

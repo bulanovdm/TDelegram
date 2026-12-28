@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
 from tdelegram.client import TelegramClient
@@ -28,11 +27,7 @@ def list_folders(client: TelegramClient, *, timeout: float = 5.0) -> list[dict[s
     the one the client remembered, waiting briefly if it has not come yet.
     The command that asked for getChatFolders failed closed on every run.
     """
-    deadline = time.monotonic() + timeout
-    event = client.latest_update("updateChatFolders")
-    while event is None and time.monotonic() < deadline:
-        time.sleep(0.05)
-        event = client.latest_update("updateChatFolders")
+    event = client.wait_for_latest_update("updateChatFolders", timeout)
     if event is None:
         raise TelegramTimeoutError(f"TDLib did not report the chat folders within {timeout:g}s.")
     return [folder_record(info) for info in event.get("chat_folders") or []]

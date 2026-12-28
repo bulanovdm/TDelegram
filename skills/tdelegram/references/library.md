@@ -82,7 +82,8 @@ profile whose database already exists, and migrated to the per-profile entry
 once authorization succeeds with it.
 
 `TelegramClient` is a context manager, and `close()` shuts the TDLib client down
-cleanly.
+cleanly. Pass `read_concurrency` (default `16`) to tune the concurrent read
+pipelining limit used by domain helpers.
 
 ## The gate in code
 
@@ -115,6 +116,11 @@ the registry failing closed.
 
 `send_request()` skips the gate and is restricted to the authorization
 handshake methods. Do not route ordinary calls through it.
+
+`client.call_batch()` and `client.call_batch_tolerant()` run read-only
+requests concurrently (up to `read_concurrency`). Every item passes the gate
+before any request is sent, so any write, destructive, or unknown method
+refuses the whole batch.
 
 ## Domain modules
 
@@ -151,6 +157,10 @@ confirmed copies come back under `messages`, undelivered ones under
 `messages.delete(..., revoke=False)` refuses supergroup/channel/secret chats
 (where TDLib always deletes for everyone) and checks delete-only-for-self
 permission before dispatching.
+
+`export.export_chat(..., media=True, media_prefetch=4)` prefetches eligible,
+in-range media files with a bounded sliding window while still writing and
+checkpointing messages sequentially.
 
 ## Paging
 

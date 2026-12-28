@@ -654,3 +654,57 @@ def test_a_delivered_message_has_no_sending_state() -> None:
 
     assert normalize.message_record({"id": 5})["sending_state"] is None
     assert normalize.message_record({"id": 5, "sending_state": None})["sending_state"] is None
+
+
+def test_utf16_mapper_matches_reference_across_unicode_and_surrogates() -> None:
+    from tdelegram.entities import Utf16Mapper, utf16_to_python_index
+
+    samples = [
+        "",
+        "plain ascii text",
+        "a\U0001f600b",
+        "\U0001f600\U0001f600\U0001f680end",
+        "привет 🌍 мир 🚀!",
+    ]
+    for sample in samples:
+        mapper = Utf16Mapper(sample)
+        max_u = len(sample.encode("utf-16-le")) // 2 + 2
+        for u in range(-2, max_u):
+            # Brute-force reference calculation.
+            expected: int | None
+            if u < 0:
+                expected = None
+            else:
+                units = 0
+                expected = None
+                for i, ch in enumerate(sample):
+                    if units == u:
+                        expected = i
+                        break
+                    units += 2 if ord(ch) > 0xFFFF else 1
+                    if units > u:
+                        break
+                else:
+                    if units == u:
+                        expected = len(sample)
+            assert mapper.to_python_index(u) == expected
+            assert utf16_to_python_index(sample, u) == expected
+
+
+def test_render_entities_deep_nesting_and_partial_overlap() -> None:
+    from tdelegram.entities import render_entities
+
+    # Deep nesting + sibling after nested + partially overlapping span (skipped)
+    formatted = {
+        "text": "a😀bcdef",
+        "entities": [
+            {"offset": 0, "length": 7, "type": {"@type": "textEntityTypeBold"}},
+            {"offset": 3, "length": 2, "type": {"@type": "textEntityTypeItalic"}},
+            {"offset": 4, "length": 3, "type": {"@type": "textEntityTypeUnderline"}},
+            {"offset": 5, "length": 2, "type": {"@type": "textEntityTypeStrikethrough"}},
+        ],
+    }
+    # offset 0..7 covers "a😀bcde" (python 0..6); italic is "bc" (py 2..4);
+    # underline overlaps (py 3..6) so skipped; strikethrough is "de" (py 4..6).
+    assert render_entities(formatted) == "*a😀_bc_~de~*f"
+

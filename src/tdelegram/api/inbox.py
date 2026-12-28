@@ -69,12 +69,12 @@ def unread_chats(
     mutes = MuteRules(client)
     seen: set[int] = set()
     found = 0
-    for current in scopes:
-        for chat_id in iter_chat_ids(client, current):
-            if chat_id in seen:
-                continue
-            seen.add(chat_id)
-            chat = client.call("getChat", {"chat_id": chat_id})
+    max_chunk = client.read_concurrency
+
+    def _emit_chunk(chunk: list[int]) -> Iterator[dict[str, Any]]:
+        nonlocal found
+        fetched = client.call_batch([("getChat", {"chat_id": cid}) for cid in chunk])
+        for chat in fetched:
             if int(chat.get("unread_count") or 0) <= 0:
                 continue
             mentioned = int(chat.get("unread_mention_count") or 0) > 0
@@ -84,6 +84,59 @@ def unread_chats(
             found += 1
             if maximum is not None and found >= maximum:
                 return
+
+    for current in scopes:
+        window = min(4, max_chunk)
+        chunk: list[int] = []
+        for chat_id in iter_chat_ids(client, current):
+            if chat_id in seen:
+                continue
+            seen.add(chat_id)
+            chunk.append(chat_id)
+            if len(chunk) < window:
+                continue
+            yield from _emit_chunk(chunk)
+            chunk = []
+            if maximum is not None and found >= maximum:
+                return
+            window = min(max_chunk, window * 2)
+        if chunk:
+            yield from _emit_chunk(chunk)
+            if maximum is not None and found >= maximum:
+                return
+
+
+def iter_unread_for_chat(
+    client: TelegramClient,
+    chat: dict[str, Any],
+    *,
+    per_chat: int,
+    names: SenderNames,
+) -> Iterator[dict[str, Any]]:
+    """Unread incoming messages for one chat, oldest first, with sender prefetch."""
+    chat_id = int(chat["id"])
+    last_read = int(chat.get("last_read_inbox_message_id") or 0)
+    wanted = min(per_chat, int(chat.get("unread_count") or 0))
+
+    def _read_already(message: dict[str, Any], last_read: int = last_read) -> bool:
+        mid = message.get("id")
+        return isinstance(mid, int) and mid <= last_read
+
+    newest_first: list[dict[str, Any]] = []
+    for message in paginate(history_pages(client, chat_id), stop_when=_read_already):
+        if message.get("is_outgoing"):
+            continue
+        newest_first.append(message)
+        if len(newest_first) >= wanted:
+            break
+    names.prefetch(newest_first)
+    title = chat.get("title")
+    unread_count = chat.get("unread_count")
+    for message in reversed(newest_first):
+        record = names.label(normalize.message_record(message))
+        record["chat_title"] = title
+        record["chat_unread_count"] = unread_count
+        yield record
 
 
 def iter_unread(
@@ -102,23 +155,4 @@ def iter_unread(
     """
     names = SenderNames(client)
     for chat in unread_chats(client, scope=scope, include_muted=include_muted, maximum=chats):
-        chat_id = int(chat["id"])
-        last_read = int(chat.get("last_read_inbox_message_id") or 0)
-        wanted = min(per_chat, int(chat.get("unread_count") or 0))
-
-        def _read_already(message: dict[str, Any], last_read: int = last_read) -> bool:
-            mid = message.get("id")
-            return isinstance(mid, int) and mid <= last_read
-
-        newest_first: list[dict[str, Any]] = []
-        for message in paginate(history_pages(client, chat_id), stop_when=_read_already):
-            if message.get("is_outgoing"):
-                continue
-            newest_first.append(message)
-            if len(newest_first) >= wanted:
-                break
-        for message in reversed(newest_first):
-            record = names.label(normalize.message_record(message))
-            record["chat_title"] = chat.get("title")
-            record["chat_unread_count"] = chat.get("unread_count")
-            yield record
+        yield from iter_unread_for_chat(client, chat, per_chat=per_chat, names=names)

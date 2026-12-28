@@ -9,15 +9,18 @@ from pathlib import Path
 from typing import Any
 
 
-def emit(record: dict[str, Any], *, fmt: str = "jsonl", out: str | None = None) -> None:
+def _format_record(record: dict[str, Any], fmt: str) -> str:
     if fmt == "json":
-        payload = json.dumps(record, ensure_ascii=False, indent=2)
-    elif fmt == "table":
-        payload = _as_table(record)
-    elif fmt == "text":
-        payload = as_text(record)
-    else:
-        payload = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(record, ensure_ascii=False, indent=2)
+    if fmt == "table":
+        return _as_table(record)
+    if fmt == "text":
+        return as_text(record)
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+
+
+def emit(record: dict[str, Any], *, fmt: str = "jsonl", out: str | None = None) -> None:
+    payload = _format_record(record, fmt)
     if out:
         with open(out, "w" if fmt == "json" else "a", encoding="utf-8") as handle:
             handle.write(payload + "\n")
@@ -49,8 +52,13 @@ def emit_many(
             if out:
                 handle.close()
         return
+    if out:
+        with open(out, "a", encoding="utf-8") as handle:
+            for record in records:
+                handle.write(_format_record(record, fmt) + "\n")
+        return
     for record in records:
-        emit(record, fmt=fmt, out=out)
+        print(_format_record(record, fmt), flush=True)
 
 
 def warn(message: str) -> None:

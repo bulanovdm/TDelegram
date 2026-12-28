@@ -114,6 +114,7 @@ def promote(
     *,
     rights: Iterable[str] = DEFAULT_RIGHTS,
     title: str = "",
+    chat: dict[str, Any] | None = None,
     allow_write: bool = False,
     allow_destructive: bool = False,
 ) -> dict[str, Any]:
@@ -125,15 +126,17 @@ def promote(
     channels do not have, so a title there is refused before anything changes
     rather than failing after the promotion went through.
     """
-    if isinstance(chat_ref, int) and title:
+    if chat is not None:
+        resolved_chat = chat
+    elif isinstance(chat_ref, int) and title:
         # A frozen numeric target: the type check still needs the real chat.
         fetched = client.call("getChat", {"chat_id": chat_ref})
         fetched_id = fetched.get("id")
-        chat = {**fetched, "id": fetched_id if isinstance(fetched_id, int) else chat_ref}
+        resolved_chat = {**fetched, "id": fetched_id if isinstance(fetched_id, int) else chat_ref}
     else:
-        chat = resolve(client, chat_ref)
-    check_member_title(chat, title)
-    chat_id = int(chat["id"])
+        resolved_chat = resolve(client, chat_ref)
+    check_member_title(resolved_chat, title)
+    chat_id = int(resolved_chat["id"])
     result = _set_status(
         client,
         chat_id,

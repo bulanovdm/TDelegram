@@ -2,12 +2,41 @@
 
 from __future__ import annotations
 
+import bisect
 import html
 import json
+import re
 from typing import Any
 
 from tdelegram.errors import TelegramError, from_td_error
 from tdelegram.transport import Transport
+
+_ASTRAL_RE = re.compile(r"[\U00010000-\U0010FFFF]")
+
+
+class Utf16Mapper:
+    """Map TDLib UTF-16 code-unit offsets to Python indices in O(log k)."""
+
+    __slots__ = ("_len", "_mids")
+
+    def __init__(self, text: str) -> None:
+        self._len = len(text)
+        if text.isascii() or _ASTRAL_RE.search(text) is None:
+            self._mids: list[int] | None = None
+        else:
+            self._mids = [m.start() + i + 1 for i, m in enumerate(_ASTRAL_RE.finditer(text))]
+
+    def to_python_index(self, utf16_offset: int) -> int | None:
+        if utf16_offset < 0:
+            return None
+        mids = self._mids
+        if mids is None:
+            return utf16_offset if utf16_offset <= self._len else None
+        i = bisect.bisect_right(mids, utf16_offset)
+        if i > 0 and mids[i - 1] == utf16_offset:
+            return None
+        py_idx = utf16_offset - i
+        return py_idx if py_idx <= self._len else None
 
 
 def parse_entities(transport: Transport, text: str, parse_mode: str | None) -> dict[str, Any]:
@@ -62,14 +91,9 @@ def utf16_to_python_index(text: str, utf16_offset: int) -> int | None:
     """
     if utf16_offset < 0:
         return None
-    units = 0
-    for index, ch in enumerate(text):
-        if units == utf16_offset:
-            return index
-        units += 2 if ord(ch) > 0xFFFF else 1
-        if units > utf16_offset:
-            return None
-    return len(text) if units == utf16_offset else None
+    if text.isascii():
+        return utf16_offset if utf16_offset <= len(text) else None
+    return Utf16Mapper(text).to_python_index(utf16_offset)
 
 
 # MarkdownV2 delimiters, which is what parse_entities asks TDLib for. Note
@@ -86,12 +110,13 @@ _MARKUP = {
 }
 
 _MARKDOWN_RESERVED = frozenset("_*[]()~`>#+-=|{}.!\\")
+_MARKDOWN_ESCAPE_TABLE = str.maketrans({ch: f"\\{ch}" for ch in _MARKDOWN_RESERVED})
 
 
 def _escape_markdown(text: str, *, in_code: bool) -> str:
     if in_code:
         return text.replace("\\", "\\\\").replace("`", "\\`")
-    return "".join(f"\\{ch}" if ch in _MARKDOWN_RESERVED else ch for ch in text)
+    return text.translate(_MARKDOWN_ESCAPE_TABLE)
 
 
 def _escape_url_markdown(url: str) -> str:
@@ -116,6 +141,7 @@ def render_entities(formatted: dict[str, Any], mode: str = "markdown") -> str:
     if not entities:
         return _escape_plain(text, mode, in_code=False)
 
+    mapper = Utf16Mapper(text)
     nodes: list[dict[str, Any]] = []
     for order, entity in enumerate(entities):
         if not isinstance(entity, dict):
@@ -125,8 +151,8 @@ def render_entities(formatted: dict[str, Any], mode: str = "markdown") -> str:
             length = int(entity.get("length", 0))
         except (ValueError, TypeError):
             continue
-        start = utf16_to_python_index(text, offset)
-        end = utf16_to_python_index(text, offset + length) if length > 0 else None
+        start = mapper.to_python_index(offset)
+        end = mapper.to_python_index(offset + length) if length > 0 else None
         if start is None or end is None or start >= end:
             continue
         nodes.append(
@@ -139,48 +165,51 @@ def render_entities(formatted: dict[str, Any], mode: str = "markdown") -> str:
             }
         )
     nodes.sort(key=lambda n: (n["start"], -n["end"], n["order"]))
+    total = len(nodes)
 
-    def render_span(
-        start: int, end: int, in_code: bool, ancestors: frozenset[int] = frozenset()
-    ) -> str:
+    def render_span(start: int, end: int, in_code: bool, idx: int) -> tuple[str, int]:
         parts: list[str] = []
         cursor = start
         last_end = start
-        for node in nodes:
-            if node["order"] in ancestors:
+        while idx < total:
+            node = nodes[idx]
+            node_start = node["start"]
+            if node_start >= end:
+                break
+            node_end = node["end"]
+            if node_end > end or node_start < last_end:
+                idx += 1
                 continue
-            if node["start"] < start or node["end"] > end or node["start"] < last_end:
-                continue
-            if node["start"] > cursor:
-                parts.append(_escape_plain(text[cursor : node["start"]], mode, in_code=in_code))
-            parts.append(render_node(node, in_code, ancestors))
-            cursor = node["end"]
-            last_end = node["end"]
+            if node_start > cursor:
+                parts.append(_escape_plain(text[cursor:node_start], mode, in_code=in_code))
+            idx += 1
+            etype = node["type"]
+            node_in_code = in_code or etype in ("textEntityTypeCode", "textEntityTypePre")
+            inner, idx = render_span(node_start, node_end, node_in_code, idx)
+            if etype == "textEntityTypeTextUrl":
+                url = str((node["entity"].get("type") or {}).get("url", ""))
+                if mode == "markdown":
+                    parts.append(f"[{inner}]({_escape_url_markdown(url)})")
+                else:
+                    parts.append(f'<a href="{html.escape(url, quote=True)}">{inner}</a>')
+            elif etype == "textEntityTypeMention":
+                parts.append(inner)
+            elif etype in _MARKUP:
+                md, tag = _MARKUP[etype]
+                if mode == "markdown":
+                    parts.append(f"{md}{inner}{md}")
+                else:
+                    parts.append(f"<{tag}>{inner}</{tag}>")
+            else:
+                parts.append(inner)
+            cursor = node_end
+            last_end = node_end
         if cursor < end:
             parts.append(_escape_plain(text[cursor:end], mode, in_code=in_code))
-        return "".join(parts)
+        return "".join(parts), idx
 
-    def render_node(node: dict[str, Any], in_code: bool, ancestors: frozenset[int]) -> str:
-        etype = node["type"]
-        node_in_code = in_code or etype in ("textEntityTypeCode", "textEntityTypePre")
-        inner = render_span(
-            node["start"], node["end"], node_in_code, ancestors | {node["order"]}
-        )
-        if etype == "textEntityTypeTextUrl":
-            url = str((node["entity"].get("type") or {}).get("url", ""))
-            if mode == "markdown":
-                return f"[{inner}]({_escape_url_markdown(url)})"
-            return f'<a href="{html.escape(url, quote=True)}">{inner}</a>'
-        if etype == "textEntityTypeMention":
-            return inner
-        if etype in _MARKUP:
-            md, tag = _MARKUP[etype]
-            if mode == "markdown":
-                return f"{md}{inner}{md}"
-            return f"<{tag}>{inner}</{tag}>"
-        return inner
-
-    return render_span(0, len(text), False)
+    rendered, _ = render_span(0, len(text), False, 0)
+    return rendered
 
 
 def _escape_plain(text: str, mode: str, *, in_code: bool) -> str:

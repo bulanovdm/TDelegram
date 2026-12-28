@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.4.0 — 2026-12-28
+
+A performance-focused release adding concurrent read-only request pipelining,
+event-driven waits, faster entity and record normalization, and bounded export
+media prefetching without relaxing any safety gate.
+
+### Added
+- `TelegramClient.call_batch()` and `TelegramClient.call_batch_tolerant()` for
+  concurrent read-only TDLib batches, bounded by
+  `TelegramClient(..., read_concurrency=16)` (validated `>= 1`). Every item is
+  authorized through the write gate before any request is sent, `FloodWait`
+  retries per item, and unfinished in-flight requests are abandoned cleanly on
+  error.
+- `export.export_chat(..., media_prefetch=4)` for bounded sliding-window media
+  prefetching (`downloadFile(..., synchronous=False)`), scoped strictly to
+  eligible, in-range messages in the current page (skipping protected chats,
+  unsavable messages, and out-of-range `--limit`/`--since` messages) while
+  keeping per-message writes and checkpoints sequential.
+- `TelegramClient.wait_for_latest_update()` for event-driven waiting on
+  remembered TDLib push updates, and `paging.paginate_pages()` for page-level
+  iteration.
+
+### Changed
+- Read pipelining across domain APIs: `chats.iter_list`,
+  `contacts.iter_contacts` (which also gains `maximum`), `inbox.unread_chats`,
+  `messages.check_delete_only_for_self`, and per-page sender prefetching
+  (`SenderNames.prefetch`) in `messages.iter_history`, `inbox`, `search`, and
+  `export`. Filtered unread scans (`chat list --unread`, `inbox`) use an
+  adaptive `4 → 8 → min(16, read_concurrency)` window.
+- Event-driven waits replacing polling loops: `files.download()` subscribes to
+  `updateFile` before `downloadFile` instead of polling `getFile`;
+  `folders.list_folders()` waits via
+  `wait_for_latest_update("updateChatFolders", ...)`; `media.transcribe()`
+  subscribes to `updateMessageContent` for the target message before
+  `recognizeSpeech`; `TelegramClient.close()` waits on an authorization-closed
+  event instead of draining the update queue; text sends (`msg send`,
+  `msg forward`) skip file-update tracking in `SendWatch`.
+- Faster normalization, entity rendering, and dispatch:
+  `entities.Utf16Mapper` replaces quadratic UTF-16 offset recomputation with
+  `O(log k)` lookup and an ASCII fast path; `render_entities()` runs in a
+  single pass with `str.translate` Markdown escaping;
+  `normalize.message_record()` reuses already-extracted text/caption/entities
+  and caches `_button_kind()`; `TelegramClient` uses a recursive `_snapshot()`
+  instead of `copy.deepcopy()` for JSON-like payloads; `DispatchLoop` uses
+  monotonic integer request IDs, a deque-backed `_BoundedUpdateQueue`, and
+  reduced lock contention.
+- Faster startup and lower I/O overhead: lazy `__version__`
+  (`importlib.metadata`), lazy `ctypes.util` and `difflib`, precompiled
+  regexes, `frozenset` schema class checks, single file open per
+  `cli.output.emit_many()` call, compact JSONL in `export` and compact JSON in
+  MCP tool results, and single chat resolution in CLI `msg delete-mine`,
+  `media upload`, and `admin promote` (plus removing redundant
+  `getChat`/`getUser` calls in `media.download_message_file` and
+  `media.transcribe`).
+- MCP: `get_unread` scans unread chats in a single pass instead of running a
+  second probe walk when truncated, `list_contacts` bounds its fetch to
+  `limit + 1`, and `ClientSession` guards `call_batch` / `call_batch_tolerant`
+  for 401 invalidation.
+- Bounded long-running caches: global search dedup (`10,000` entries),
+  `MessageWatch` dedup (`4,096` entries), and `watch_messages` chat title cache
+  (`512` entries) are bounded LRU caches.
+- CI, Docker, and release GitHub Actions workflows updated to Node.js 24 action
+  releases.
+
+### Fixed
+- `chat list --unread` with a small `--limit` now requests an initial
+  `getChats` batch of `1000` (instead of clamping to `--limit`), finding sparse
+  unread chats deeper in the list without extra short pages.
+
 ## 0.3.0 — 2026-12-14
 
 The review fixes: the write gate now authorizes the exact request sent, confirmation

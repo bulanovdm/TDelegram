@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -143,17 +144,19 @@ _SECRET_KEY_MARKERS = ("password", "secret", "api_hash", "database_encryption_ke
 _SECRET_KEYS = frozenset({"code", "recovery_code", "new_hint"})
 
 
-def _scrub_text(value: str) -> str:
-    import re
+_URL_USERINFO_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+(?::[^/\s:@]*)?@"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:secret|pass|password|token|api_hash|key)=)[^&\s'\"]+",
+    re.IGNORECASE,
+)
 
+
+def _scrub_text(value: str) -> str:
     # URL userinfo and secret-bearing query parameters never belong in a preview.
-    value = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+(?::[^/\s:@]*)?@", r"\1***@", value)
-    value = re.sub(
-        r"([?&](?:secret|pass|password|token|api_hash|key)=)[^&\s'\"]+",
-        r"\1***",
-        value,
-        flags=re.IGNORECASE,
-    )
+    value = _URL_USERINFO_RE.sub(r"\1***@", value)
+    value = _QUERY_SECRET_RE.sub(r"\1***", value)
     return value
 
 
