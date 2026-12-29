@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.4.1 — 2026-12-29
+
+A hardening and bug-fix release tightening the safety gate and profile
+permissions, fixing concurrency and pipelining edge cases introduced in 0.4.0,
+and addressing schema, entity, MCP, and input-validation issues.
+
+### Security
+- Promoted `getManagedBotToken` (which accepts `revoke=true` and exposes secret
+  bot credentials), `upgradeBasicGroupChatToSupergroupChat`, and
+  `setBusinessAccountUsername` to `destructive` in the shared method registry
+  (`scripts/generate_method_registry.py` and `src/tdelegram/methods.json`).
+- `safety._spend_trigger()` now raises its inspection depth cap to `32` and
+  fails closed when exceeded instead of skipping nested payloads.
+- `_URL_USERINFO_RE` in `safety.py` now redacts passwords containing colons
+  (for example `socks5://user:a:b@host:1080`).
+- Profile directories (`session_dir`, profile root, `tdlib/`, and `files/`) are
+  now created and tightened to owner-only `0o700` permissions via
+  `config.ensure_private_dir()`, and `credentials.file_set()` writes through
+  `os.fdopen()` while keeping `0o600` permissions.
+- Keychain subprocess lookups and writes on macOS and Linux now enforce a
+  `10s` timeout and fall back cleanly on `subprocess.TimeoutExpired`.
+
+### Changed
+- MCP `download_media` now returns the normalized `normalize.file_record(...)`
+  shape, matching its documentation and `tdelegram media download`.
+- Removed the unused direct `rich>=13` runtime dependency from `pyproject.toml`.
+- Added `/usr/lib/aarch64-linux-gnu/libtdjson.so` to Linux library discovery in
+  `config.discover_library()`, and added a `td_execute` fallback in `tdjson.py`
+  to silence TDLib logs when `td_set_log_verbosity_level` is unavailable.
+- CLI `handle_errors()` now renders full confirmation previews via
+  `show_preview()` on uncaught `ConfirmationRequired`, and `cli.output` expands
+  `~` paths via `data_file()`.
+
+### Fixed
+- **Batch pipelining & dispatch loop:** `TelegramClient._run_batch()` now
+  always re-raises `AuthError` even in `call_batch_tolerant()` (restoring MCP
+  `ClientSession` invalidation on 401), enforces one shared chunk deadline
+  instead of an `N × timeout` cascade, deduplicates simultaneous `FloodWait`
+  sleeps within a chunk, and abandons all unfinished futures reliably in
+  `finally`. `DispatchLoop.remove_client()` now immediately fails in-flight
+  futures for closed clients, `abandon()` skips already-dispatched requests,
+  `_Subscriber` locks handler registration, `TelegramClient.latest_update()`
+  reads under `_latest_cond`, and `_snapshot()` guards recursion depth at `64`.
+- **Downloads, watches & read receipts:** `files.download()` now starts its
+  deadline before `downloadFile`, suppresses redundant `getFile` polls while
+  `updateFile` progress events arrive (falling back to exponential backoff),
+  and validates `timeout > 0`; `files.wait_for_send()` handles missing
+  `message_ids`; `files.unsent_in_chat()` validates `scan >= 1` and caps page
+  limit to `100`. `MessageWatch` now locks `_seen` and uses a bounded update
+  queue, `follow()` / `watch_messages()` clamp wait steps to remaining deadline
+  and convert invalid regexes to `ValueError`, and `chats.mark_read_ids()`
+  always closes chats opened with `openChat` in a `finally` block.
+- **Chat resolution & export:** `chats.resolve(client, int)` now fetches the
+  full chat object via `getChat` (fixing `has_protected_content` checks in
+  `export_chat()` and metadata lookups in `chats.info()` / `members()` /
+  `set_notification_mute()`), while `chats.resolve_id(client, int)` remains
+  zero-RPC. `export._Writer._save_media()` catches `OSError` on evicted cached
+  media and records `media_error` instead of aborting the export.
+- **Schema, errors, entities, auth & validation:** `schema.validate()` rejects
+  non-finite `double` values (`NaN`/`Inf`) and non-string `@type` values
+  instead of raising `TypeError`; `errors.from_td_error()` matches
+  `retry_after` with an underscore; `entities.render_entities()` validates
+  `mode` and renders `textEntityTypePreCode` and `textEntityTypeSpoiler` in
+  both MarkdownV2 and HTML; `auth.current_state()` and `auth.run_auth()`
+  surface `getAuthorizationState` errors immediately; `SenderNames.prefetch()`
+  preserves LRU order and skips non-integer IDs; `resolve_user_id()` rejects
+  malformed strings like `"--123"`; `normalize` guards non-dict formatted text
+  and handles `reactionTypePaid`; `dates` converts huge relative-date overflows
+  to `ValueError`; `media.transcribe()` maps speech errors through
+  `from_td_error()`; and chat scopes and positive count/limit/timeout bounds
+  are validated across domain APIs and CLI options.
+
 ## 0.4.0 — 2026-12-28
 
 A performance-focused release adding concurrent read-only request pipelining,

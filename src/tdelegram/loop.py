@@ -82,11 +82,25 @@ class _Subscriber:
         self.queue = _BoundedUpdateQueue(maxsize=maxsize)
         self.dropped = 0
         self.handlers: list[UpdateHandler] = []
+        self._handlers_lock = threading.Lock()
+
+    def add_handler(self, handler: UpdateHandler) -> None:
+        with self._handlers_lock:
+            self.handlers.append(handler)
+
+    def remove_handler(self, handler: UpdateHandler) -> None:
+        with self._handlers_lock:
+            try:
+                self.handlers.remove(handler)
+            except ValueError:
+                pass
 
     def push(self, event: dict[str, Any]) -> None:
         if self.queue.put_drop_oldest(event):
             self.dropped += 1
-        for handler in list(self.handlers):
+        with self._handlers_lock:
+            snapshot = list(self.handlers)
+        for handler in snapshot:
             try:
                 handler(event)
             except Exception:
@@ -98,7 +112,7 @@ class DispatchLoop:
 
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
-        self._pending: dict[str, Future[dict[str, Any]]] = {}
+        self._pending: dict[str, tuple[int, Future[dict[str, Any]]]] = {}
         self._abandoned: OrderedDict[str, float] = OrderedDict()
         self._subscribers: dict[int, _Subscriber] = {}
         self._lock = threading.Lock()
@@ -134,18 +148,34 @@ class DispatchLoop:
                 self._subscribers[client_id] = sub
             return sub
 
+    def _record_abandoned_locked(self, extra: str) -> None:
+        self._abandoned[extra] = time.monotonic()
+        while len(self._abandoned) > MAX_ABANDONED:
+            self._abandoned.popitem(last=False)
+
     def remove_client(self, client_id: int) -> None:
-        """Unregister a closed client; stop and evict the loop when it empties.
+        """Unregister a closed client; fail its in-flight requests and retire when empty.
 
         Without this the subscriber (and through its handlers the closed
-        TelegramClient) was retained for the life of the process, and a
-        stopped loop stayed registered, so a later client on the same
-        transport silently reused a dead reader.
+        TelegramClient) was retained for the life of the process, a stopped
+        loop stayed registered, and concurrent callers waiting on pending
+        futures hung until their full timeout elapsed.
         """
+        orphaned: list[Future[dict[str, Any]]] = []
         with self._lock:
             self._subscribers.pop(client_id, None)
+            stale_extras = [
+                extra for extra, (cid, _) in self._pending.items() if cid == client_id
+            ]
+            for extra in stale_extras:
+                _, fut = self._pending.pop(extra)
+                self._record_abandoned_locked(extra)
+                orphaned.append(fut)
             if not self._subscribers:
                 self._running = False
+        for fut in orphaned:
+            if not fut.done():
+                fut.set_exception(RuntimeError("The Telegram client has closed."))
 
     def submit(
         self, client_id: int, request: dict[str, Any], *, copy: bool = True
@@ -159,7 +189,7 @@ class DispatchLoop:
         with self._lock:
             if client_id not in self._subscribers:
                 raise RuntimeError("The Telegram client has closed.")
-            self._pending[extra] = future
+            self._pending[extra] = (client_id, future)
         try:
             self._transport.send(client_id, data)
         except BaseException:
@@ -171,10 +201,9 @@ class DispatchLoop:
     def abandon(self, extra: str) -> None:
         """Drop a pending `@extra` and remember it briefly so a late reply is discarded."""
         with self._lock:
-            self._pending.pop(extra, None)
-            self._abandoned[extra] = time.monotonic()
-            while len(self._abandoned) > MAX_ABANDONED:
-                self._abandoned.popitem(last=False)
+            if self._pending.pop(extra, None) is None:
+                return
+            self._record_abandoned_locked(extra)
 
     def await_result(
         self, extra: str, future: Future[dict[str, Any]], method: str, timeout: float
@@ -234,7 +263,8 @@ class DispatchLoop:
                 if extra in self._abandoned:
                     self._abandoned.pop(extra, None)
                     return
-                future = self._pending.pop(extra, None)
+                entry = self._pending.pop(extra, None)
+            future = entry[1] if entry is not None else None
             if future is not None and not future.done():
                 future.set_result(event)
                 return

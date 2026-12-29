@@ -10,7 +10,7 @@ from typing import Any
 from tdelegram import normalize
 from tdelegram.api.chats import resolve_id
 from tdelegram.client import TelegramClient
-from tdelegram.errors import TelegramError, TelegramTimeoutError
+from tdelegram.errors import TelegramError, TelegramTimeoutError, from_td_error
 from tdelegram.files import download as _download
 from tdelegram.files import send_and_wait, unsent_in_chat
 from tdelegram.files import send_file as _send_file
@@ -56,6 +56,8 @@ def upload(
     go without the upload advancing. `wait=False` is for a caller whose client
     stays open to see the outcome.
     """
+    if wait and timeout <= 0:
+        raise ValueError("The upload timeout must be positive.")
     chat_id = resolve_id(client, chat_ref)
 
     def send() -> dict[str, Any]:
@@ -95,7 +97,7 @@ def local_file(path: str | Path) -> dict[str, Any]:
 
 def send_photo(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     path: str | Path,
     *,
     caption: str = "",
@@ -117,7 +119,7 @@ def send_photo(
 
 def send_video(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     path: str | Path,
     *,
     caption: str = "",
@@ -139,7 +141,7 @@ def send_video(
 
 def send_voice(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     path: str | Path,
     *,
     caption: str = "",
@@ -160,7 +162,11 @@ def send_voice(
 
 
 def send_sticker(
-    client: TelegramClient, chat_ref: str, sticker_file_id: int, *, allow_write: bool = False
+    client: TelegramClient,
+    chat_ref: str | int,
+    sticker_file_id: int,
+    *,
+    allow_write: bool = False,
 ) -> dict[str, Any]:
     return client.call(
         "sendMessage",
@@ -195,6 +201,8 @@ def transcribe(
     the account's quota -- a few a week without Premium -- and the text arrives
     later, as an update, which this waits for.
     """
+    if timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout!r}.")
     chat_id = resolve_id(client, chat_ref)
     media = _get_message_media(client, chat_id, message_id)
     if media.get("kind") not in ("voice_note", "video_note"):
@@ -240,9 +248,11 @@ def transcribe(
                 }
             if result.get("@type") == "speechRecognitionResultError":
                 error = result.get("error") or {}
-                raise TelegramError(
-                    int(error.get("code") or 400),
-                    str(error.get("message") or "speech recognition failed"),
+                raise from_td_error(
+                    {
+                        "code": int(error.get("code") or 400),
+                        "message": str(error.get("message") or "speech recognition failed"),
+                    },
                     "recognizeSpeech",
                 )
         raise TelegramTimeoutError(f"No transcript arrived within {timeout:g}s.")

@@ -598,7 +598,9 @@ def msg_search(
 def msg_transcribe(
     chat: str = typer.Option(..., "--chat"),
     message_id: int = typer.Option(..., "--id"),
-    timeout: float = typer.Option(60.0, "--timeout", help="Seconds to wait for the text"),
+    timeout: float = typer.Option(
+        60.0, "--timeout", min=0.1, help="Seconds to wait for the text"
+    ),
 ) -> None:
     """The words of a voice or video message.
 
@@ -1030,7 +1032,7 @@ def proxy_ping(
 @handle_errors
 def proxy_check(
     proxy_id: int = typer.Argument(...),
-    timeout: float = typer.Option(10.0, "--timeout", help="Seconds to wait"),
+    timeout: float = typer.Option(10.0, "--timeout", min=0.1, help="Seconds to wait"),
 ) -> None:
     """Whether a stored proxy can reach Telegram at all; fails if it cannot."""
     from tdelegram.api import proxies
@@ -1064,7 +1066,7 @@ def watch(
     sender: int | None = typer.Option(None, "--sender", help="Only this user"),
     include_outgoing: bool = typer.Option(False, "--include-outgoing"),
     duration: str | None = typer.Option(None, "--for", help="Stop after 90s, 30m, 2h..."),
-    count: int | None = typer.Option(None, "--count", help="Stop after this many matches"),
+    count: int | None = typer.Option(None, "--count", min=1, help="Stop after this many matches"),
 ) -> None:
     """Stream new messages that match, as records -- an alert feed. Read-only.
 

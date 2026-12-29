@@ -159,6 +159,8 @@ def send(
     """
     from tdelegram.api.topics import topic_object
 
+    if wait and timeout <= 0:
+        raise ValueError("The delivery timeout must be positive.")
     chat_id = resolve_id(client, chat_ref)
     content = _input_text(client, text, parse_mode)
     params: dict[str, Any] = {"chat_id": chat_id, "input_message_content": content}
@@ -349,7 +351,7 @@ def delete_in_batches(
     """
     from tdelegram.errors import InvalidRequest, TelegramPermissionError
 
-    if not revoke:
+    if not revoke and not (allow_write and allow_destructive):
         check_delete_only_for_self(client, chat_id, list(message_ids))
     refusals = (InvalidRequest, TelegramPermissionError)
     deleted, skipped = 0, []

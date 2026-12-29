@@ -687,10 +687,14 @@ def _register_reads(server: MCPServer, session: ClientSession) -> None:
 
         Returns the file record, including its local path. Nothing is sent to Telegram.
         """
+        from tdelegram import normalize
+
         seconds = max(1.0, min(timeout_seconds, MAX_DOWNLOAD_SECONDS))
         return respond(
-            lambda: media_api.download_message_file(
-                session.client(), chat, message_id, timeout=seconds
+            lambda: normalize.file_record(
+                media_api.download_message_file(
+                    session.client(), chat, message_id, timeout=seconds
+                )
             )
         )
 

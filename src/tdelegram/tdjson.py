@@ -33,7 +33,7 @@ class TdJsonLib:
             lib.td_set_log_verbosity_level.argtypes = [ctypes.c_int]
             lib.td_set_log_verbosity_level(0)
         except AttributeError:
-            pass
+            lib.td_execute(b'{"@type":"setLogVerbosityLevel","new_verbosity_level":0}')
 
     def create_client_id(self) -> int:
         return int(self._lib.td_create_client_id())

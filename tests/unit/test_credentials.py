@@ -489,3 +489,36 @@ def test_legacy_file_key_migrates_to_only_the_profile_with_a_database(
     creds.file_secret_path(tmp_path, "database_key").unlink()
     assert provider("existing").get_database_key() == "old-key"
     assert provider("fresh").get_database_key() == ""
+
+
+def test_keychain_helpers_degrade_on_subprocess_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def hang(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 10))
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    assert creds._macos_get("s", "a") is None
+    assert creds._macos_set("s", "a", "v") is False
+    assert creds._linux_get("s", "a") is None
+    assert creds._linux_set("s", "a", "v") is False
+
+
+def test_session_lock_and_profile_dirs_are_owner_only(tmp_path: Path) -> None:
+    import os
+
+    from tdelegram.cli.context import _prepare_profile_dirs
+    from tdelegram.config import SessionLock
+
+    profile = tmp_path / "private-profile"
+    old_umask = os.umask(0o000)
+    try:
+        lock = SessionLock(profile)
+        lock.acquire()
+        try:
+            db_dir, files_dir = _prepare_profile_dirs(profile)
+        finally:
+            lock.release()
+    finally:
+        os.umask(old_umask)
+    for directory in (profile, db_dir, files_dir):
+        assert directory.stat().st_mode & 0o777 == 0o700
+

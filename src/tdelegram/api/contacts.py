@@ -84,6 +84,3 @@ def remove_contacts(
         allow_write=allow_write,
         allow_destructive=allow_destructive,
     )
-
-
-# -- search -----------------------------------------------------------

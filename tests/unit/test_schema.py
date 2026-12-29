@@ -150,3 +150,23 @@ def test_the_schema_file_must_be_there(monkeypatch: pytest.MonkeyPatch, tmp_path
     finally:
         monkeypatch.undo()
         schema._shapes.cache_clear()
+
+
+def test_unhashable_nested_type_and_non_finite_double_return_problems() -> None:
+    bad_type = schema.validate(
+        {
+            "@type": "sendMessage",
+            "chat_id": 1,
+            "input_message_content": {"@type": ["not", "a", "string"]},
+        }
+    )
+    assert bad_type and "needs an @type" in bad_type[0]
+    bad_nan = schema.validate(
+        {"@type": "testProxy", "proxy": None, "dc_id": 2, "timeout": float("nan")}
+    )
+    assert bad_nan and "finite number" in bad_nan[0]
+    bad_inf = schema.validate(
+        {"@type": "testProxy", "proxy": None, "dc_id": 2, "timeout": float("inf")}
+    )
+    assert bad_inf and "finite number" in bad_inf[0]
+

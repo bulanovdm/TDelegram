@@ -307,3 +307,42 @@ def test_gate_snapshots_nested_payment_options(client, transport, monkeypatch) -
     monkeypatch.setattr(safety, "verdict", change_after_check)
     client.call("sendMessage", {"options": options}, allow_write=True)
     assert transport.sent[-1][1]["options"]["paid_message_star_count"] == 0
+
+
+def test_spend_trigger_fails_closed_past_depth_limit() -> None:
+    deep: dict[str, object] = {"paid_message_star_count": 0}
+    for _ in range(35):
+        deep = {"nested": deep}
+    assert safety.verdict("sendMessage", deep) == "destructive"
+    assert "depth" in safety.reason("sendMessage", deep)
+
+
+def test_preview_redacts_url_passwords_containing_colons() -> None:
+    redacted = safety.redact_preview({"url": "socks5://alice:p:a:s:s@1.2.3.4:1080"})
+    assert "p:a:s:s" not in redacted["url"]
+    assert redacted["url"] == "socks5://***@1.2.3.4:1080"
+
+
+def test_snapshot_rejects_cyclic_and_over_deep_params(client: object) -> None:
+    from tdelegram.client import TelegramClient
+
+    assert isinstance(client, TelegramClient)
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(ValueError, match="maximum depth"):
+        client.call("getMe", cyclic)
+
+
+@pytest.mark.parametrize(
+    "method,params",
+    [
+        ("getManagedBotToken", {"bot_user_id": 1, "revoke": True}),
+        ("upgradeBasicGroupChatToSupergroupChat", {"chat_id": 1}),
+        ("setBusinessAccountUsername", {"business_connection_id": "c", "username": "u"}),
+    ],
+)
+def test_newly_promoted_destructive_methods_are_gated(client, transport, method, params) -> None:
+    with pytest.raises(DestructiveConfirmationRequired):
+        client.call(method, params, allow_write=True)
+    assert not transport.sent
+

@@ -306,10 +306,13 @@ def current_state(
     the saved session is. Answering "am I logged in?" therefore means clearing
     the steps that stored secrets can clear, then reporting what is left.
     """
-    state = str(client.send_request({"@type": "getAuthorizationState"}).get("@type", ""))
+    initial = client.send_request({"@type": "getAuthorizationState"})
+    state = str(initial.get("@type", "")) if isinstance(initial, dict) else ""
     seen: set[str] = set()
     blocked_on = ""
     failure: str | None = None
+    if isinstance(initial, dict) and state == "error":
+        failure = str(from_td_error(initial, "getAuthorizationState"))
     while state in UNATTENDED_STATES and state not in seen:
         seen.add(state)
         try:
@@ -336,7 +339,11 @@ def current_state(
             # which used to blame whichever credential the state names first.
             failure = str(from_td_error(result, str(request.get("@type", ""))))
             break
-        state = str(client.send_request({"@type": "getAuthorizationState"}).get("@type", ""))
+        polled = client.send_request({"@type": "getAuthorizationState"})
+        state = str(polled.get("@type", "")) if isinstance(polled, dict) else ""
+        if isinstance(polled, dict) and state == "error":
+            failure = str(from_td_error(polled, "getAuthorizationState"))
+            break
     authorized = state == "authorizationStateReady"
     if authorized:
         migrate = getattr(provider, "migrate_legacy_credentials", None)
@@ -547,11 +554,13 @@ def run_auth(
     # Asking for the current state both wakes it and seeds the machine,
     # so this must happen before the update loop or it waits forever.
     bootstrap = client.send_request({"@type": "getAuthorizationState"})
-    if isinstance(bootstrap, dict) and str(bootstrap.get("@type", "")).startswith(
-        "authorizationState"
-    ):
-        if advance(bootstrap):
-            return {"@type": "ok"}
+    if isinstance(bootstrap, dict):
+        btype = str(bootstrap.get("@type", ""))
+        if btype == "error":
+            raise from_td_error(bootstrap, "getAuthorizationState")
+        if btype.startswith("authorizationState"):
+            if advance(bootstrap):
+                return {"@type": "ok"}
 
     while True:
         if time.monotonic() > deadline:

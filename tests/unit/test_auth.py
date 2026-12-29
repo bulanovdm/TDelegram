@@ -358,3 +358,30 @@ def test_current_state_reports_the_tdlib_error_not_a_guess() -> None:
     assert report["authorized"] is False
     assert "API_ID_INVALID" in report["needs"]
     assert "API_ID_INVALID" in report["error"]
+
+
+def test_bootstrap_get_authorization_state_error_surfaces_immediately() -> None:
+    from tdelegram.auth import current_state
+    from tdelegram.errors import TelegramError
+
+    client = DormantClient(
+        {
+            "getAuthorizationState": {
+                "@type": "error",
+                "code": 500,
+                "message": "INTERNAL_BOOTSTRAP_FAILURE",
+            }
+        }
+    )
+    with pytest.raises(TelegramError, match="INTERNAL_BOOTSTRAP_FAILURE"):
+        _run(client)
+    report = current_state(
+        client,
+        StaticProvider(),
+        database_directory="/tmp/db",
+        files_directory="/tmp/files",
+    )
+    assert report["authorized"] is False
+    assert "INTERNAL_BOOTSTRAP_FAILURE" in report["error"]
+    assert "INTERNAL_BOOTSTRAP_FAILURE" in report["needs"]
+

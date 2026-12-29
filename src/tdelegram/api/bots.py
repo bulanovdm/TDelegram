@@ -129,6 +129,3 @@ def answer_inline(
         {"inline_query_id": inline_query_id, "results": results},
         allow_write=allow_write,
     )
-
-
-# -- stories ----------------------------------------------------------

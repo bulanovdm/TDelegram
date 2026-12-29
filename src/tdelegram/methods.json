@@ -1724,8 +1724,8 @@
     "verdict": "read"
   },
   "getManagedBotToken": {
-    "reason": "heuristic: get* lookup without remote mutation",
-    "verdict": "read"
+    "reason": "can irreversibly revoke a managed bot's token and exposes bot credentials",
+    "verdict": "destructive"
   },
   "getMapThumbnailFile": {
     "reason": "heuristic: get* lookup without remote mutation",
@@ -3244,8 +3244,8 @@
     "verdict": "write"
   },
   "setBusinessAccountUsername": {
-    "reason": "heuristic: setBusinessAccountUsername mutates remote or account state",
-    "verdict": "write"
+    "reason": "frees the old business username for anyone to claim",
+    "verdict": "destructive"
   },
   "setBusinessAwayMessageSettings": {
     "reason": "heuristic: setBusinessAwayMessageSettings mutates remote or account state",
@@ -4048,8 +4048,8 @@
     "verdict": "write"
   },
   "upgradeBasicGroupChatToSupergroupChat": {
-    "reason": "heuristic: upgradeBasicGroupChatToSupergroupChat mutates remote or account state",
-    "verdict": "write"
+    "reason": "upgrade from basic group to supergroup is one-way",
+    "verdict": "destructive"
   },
   "upgradeGift": {
     "reason": "spends Telegram Stars upgrading a gift",

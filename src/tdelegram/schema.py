@@ -17,6 +17,7 @@ td_api.tl as `methods.json`.
 from __future__ import annotations
 
 import json
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -199,8 +200,10 @@ def _check_value(tl_type: str, value: Any, path: str, problems: list[str], depth
             problems.append(f"{path}: expected {tl_type}, got {_kind(value)}")
         return
     if tl_type == "double":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            problems.append(f"{path}: expected a number, got {_kind(value)}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(
+            value
+        ):
+            problems.append(f"{path}: expected a finite number, got {_kind(value)}")
         return
     if tl_type in ("string", "bytes"):
         if not isinstance(value, str):
@@ -223,7 +226,7 @@ def _check_value(tl_type: str, value: Any, path: str, problems: list[str], depth
         name = tl_type
     else:
         member_set: frozenset[str] = _shapes()["class_sets"].get(tl_type, frozenset())
-        if not declared:
+        if not isinstance(declared, str) or not declared:
             members = constructors_of(tl_type)
             problems.append(f"{path}: {tl_type} needs an @type, one of {_names(members)}")
             return
@@ -233,7 +236,7 @@ def _check_value(tl_type: str, value: Any, path: str, problems: list[str], depth
                 f"{path}: {declared!r} is not a {tl_type}; use one of {_names(members)}"
             )
             return
-        name = str(declared)
+        name = declared
     entry = constructor(name)
     if entry is None:
         problems.append(f"{path}: {name!r} is not a TDLib object")

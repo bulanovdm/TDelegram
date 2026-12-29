@@ -109,7 +109,13 @@ def from_td_error(obj: dict[str, Any], method: str = "") -> TelegramError:
         return TelegramError(406, "", method)
     message = str(obj.get("message", "unknown error"))
     lowered = message.lower()
-    if "flood" in lowered or code == 429 or "slowmode" in lowered or "retry after" in lowered:
+    if (
+        "flood" in lowered
+        or code == 429
+        or "slowmode" in lowered
+        or "retry after" in lowered
+        or "retry_after" in lowered
+    ):
         return FloodWait(code, message, method, parse_retry_after(message))
     if code == 401:
         return AuthError(code, message, method)
@@ -120,8 +126,6 @@ def from_td_error(obj: dict[str, Any], method: str = "") -> TelegramError:
     if code == 400:
         return InvalidRequest(code, message, method)
     if code == 420:
-        return FloodWait(code, message, method, parse_retry_after(message))
-    if code == 429:
         return FloodWait(code, message, method, parse_retry_after(message))
     return TelegramError(code, message, method)
 

@@ -128,13 +128,16 @@ def promote(
     """
     if chat is not None:
         resolved_chat = chat
-    elif isinstance(chat_ref, int) and title:
-        # A frozen numeric target: the type check still needs the real chat.
-        fetched = client.call("getChat", {"chat_id": chat_ref})
-        fetched_id = fetched.get("id")
-        resolved_chat = {**fetched, "id": fetched_id if isinstance(fetched_id, int) else chat_ref}
+    elif isinstance(chat_ref, int) and not title:
+        resolved_chat = {"@type": "chat", "id": chat_ref}
     else:
-        resolved_chat = resolve(client, chat_ref)
+        fetched = resolve(client, chat_ref)
+        fetched_id = fetched.get("id")
+        resolved_chat = (
+            {**fetched, "id": fetched_id if isinstance(fetched_id, int) else chat_ref}
+            if isinstance(chat_ref, int)
+            else fetched
+        )
     check_member_title(resolved_chat, title)
     chat_id = int(resolved_chat["id"])
     result = _set_status(

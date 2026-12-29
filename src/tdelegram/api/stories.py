@@ -43,6 +43,3 @@ def delete_story(
         allow_write=allow_write,
         allow_destructive=allow_destructive,
     )
-
-
-# -- secret chats -----------------------------------------------------

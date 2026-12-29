@@ -14,10 +14,15 @@ from tdelegram.paging import paginate
 _INT_RE = re.compile(r"-?\d+")
 
 
+_CHAT_LIST_SCOPES = frozenset({"main", "archive", "all"})
+
+
 def chat_list_object(scope: str) -> dict[str, str]:
     if scope == "archive":
         return {"@type": "chatListArchive"}
-    return {"@type": "chatListMain"}
+    if scope == "main":
+        return {"@type": "chatListMain"}
+    raise ValueError(f"Unknown chat scope {scope!r}; use main, archive, or all.")
 
 
 SELF_REFS = frozenset({"me", "self", "saved"})
@@ -52,13 +57,14 @@ def resolve(client: TelegramClient, chat_ref: str | int) -> dict[str, Any]:
     comes back USERNAME_INVALID, which is a confusing answer to a reasonable
     request.
 
-    An int is already resolved -- the caller holds the id -- so it is taken
-    as-is with no lookup. That is what confirmation flows freeze a target
-    with: resolving a @username again after a preview could name a different
-    chat than the one that was previewed.
+    Always returns a real TDLib chat object (including `type`, `title`, and
+    `has_protected_content`), even when given a numeric `int`. Callers that
+    only need the numeric ID without an extra `getChat` lookup use
+    `resolve_id()`, which accepts an `int` as-is so confirmation flows can
+    freeze targets before the gate.
     """
     if isinstance(chat_ref, int):
-        return {"@type": "chat", "id": chat_ref}
+        return client.call("getChat", {"chat_id": chat_ref})
     value = chat_ref.strip()
     if value.startswith("@"):
         value = value[1:]
@@ -75,6 +81,8 @@ def resolve(client: TelegramClient, chat_ref: str | int) -> dict[str, Any]:
 
 
 def resolve_id(client: TelegramClient, chat_ref: str | int) -> int:
+    if isinstance(chat_ref, int):
+        return chat_ref
     chat = resolve(client, chat_ref)
     cid = chat.get("id")
     if not isinstance(cid, int):
@@ -128,7 +136,9 @@ def _details_for_chats(
     return details
 
 
-def info(client: TelegramClient, chat_ref: str, *, include_raw: bool = False) -> dict[str, Any]:
+def info(
+    client: TelegramClient, chat_ref: str | int, *, include_raw: bool = False
+) -> dict[str, Any]:
     chat = resolve(client, chat_ref)
     return normalize.chat_record(chat, detail=detail_of(client, chat), include_raw=include_raw)
 
@@ -140,6 +150,8 @@ def iter_list(
     maximum: int | None = None,
     unread_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
+    if scope not in _CHAT_LIST_SCOPES:
+        raise ValueError(f"Unknown chat scope {scope!r}; use main, archive, or all.")
     if maximum is not None and maximum <= 0:
         raise ValueError(f"maximum must be positive, got {maximum!r}.")
     scopes = ("main", "archive") if scope == "all" else (scope,)
@@ -224,7 +236,9 @@ def create_basic_group(
     )
 
 
-def join(client: TelegramClient, chat_ref: str, *, allow_write: bool = False) -> dict[str, Any]:
+def join(
+    client: TelegramClient, chat_ref: str | int, *, allow_write: bool = False
+) -> dict[str, Any]:
     return client.call(
         "joinChat", {"chat_id": resolve_id(client, chat_ref)}, allow_write=allow_write
     )
@@ -255,7 +269,7 @@ def leave(
 
 
 def archive(
-    client: TelegramClient, chat_ref: str, *, archived: bool = True, allow_write: bool = False
+    client: TelegramClient, chat_ref: str | int, *, archived: bool = True, allow_write: bool = False
 ) -> dict[str, Any]:
     return client.call(
         "addChatToList",
@@ -268,7 +282,7 @@ def archive(
 
 
 def set_pinned(
-    client: TelegramClient, chat_ref: str, *, pinned: bool = True, allow_write: bool = False
+    client: TelegramClient, chat_ref: str | int, *, pinned: bool = True, allow_write: bool = False
 ) -> dict[str, Any]:
     return client.call(
         "toggleChatIsPinned",
@@ -319,13 +333,22 @@ def mark_read_ids(
 ) -> dict[str, Any]:
     """Apply the same read boundary that was shown in the preview."""
     if message_ids:
+        opened = False
         if allow_write:
             client.call("openChat", {"chat_id": chat_id})
-        client.call(
-            "viewMessages",
-            {"chat_id": chat_id, "message_ids": message_ids, "force_read": True},
-            allow_write=allow_write,
-        )
+            opened = True
+        try:
+            client.call(
+                "viewMessages",
+                {"chat_id": chat_id, "message_ids": message_ids, "force_read": True},
+                allow_write=allow_write,
+            )
+        finally:
+            if opened:
+                try:
+                    client.call("closeChat", {"chat_id": chat_id})
+                except TelegramError:
+                    pass
     return {
         "@type": "ok",
         "chat_id": chat_id,
@@ -341,11 +364,7 @@ def set_notification_mute(
     # fields: sending a bare {mute_for} reset every omitted use_default_*
     # flag to false in TDLib, silently disabling the chat's sound, preview
     # and story settings along with its notifications.
-    chat = (
-        client.call("getChat", {"chat_id": chat_ref})
-        if isinstance(chat_ref, int)
-        else resolve(client, chat_ref)
-    )
+    chat = resolve(client, chat_ref)
     settings: dict[str, Any] = dict(chat.get("notification_settings") or {})
     settings["@type"] = "chatNotificationSettings"
     settings["use_default_mute_for"] = False
@@ -363,7 +382,7 @@ def set_notification_mute(
 
 
 def invite_link(
-    client: TelegramClient, chat_ref: str, *, allow_write: bool = False
+    client: TelegramClient, chat_ref: str | int, *, allow_write: bool = False
 ) -> dict[str, Any]:
     return client.call(
         "createChatInviteLink",
@@ -373,7 +392,7 @@ def invite_link(
 
 
 def members(
-    client: TelegramClient, chat_ref: str, *, limit: int = 100, offset: int = 0
+    client: TelegramClient, chat_ref: str | int, *, limit: int = 100, offset: int = 0
 ) -> dict[str, Any]:
     """One bounded page of a group's members, most recently active first.
 

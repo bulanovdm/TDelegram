@@ -123,6 +123,8 @@ MUST_BE_GATED = [
     "openSponsoredChat",
     "viewSponsoredChat",
     "viewVideoMessageAdvertisement",
+    # Can revoke a live bot's token and exposes secret bot credentials.
+    "getManagedBotToken",
 ]
 
 
@@ -177,13 +179,16 @@ MUST_BE_DESTRUCTIVE = [
     "transferBusinessAccountStars",
     "setUsername",
     "setSupergroupUsername",
+    "setBusinessAccountUsername",
     "disableAllSupergroupUsernames",
     "setPassword",
     "recoverPassword",
     "setAccountTtl",
     "setChatMessageAutoDeleteTime",
     "disconnectAllWebsites",
+    "getManagedBotToken",
     "toggleSupergroupIsBroadcastGroup",
+    "upgradeBasicGroupChatToSupergroupChat",
     "toggleSupergroupIsAllHistoryAvailable",
     "clearAllDraftMessages",
     "unpinAllChatMessages",

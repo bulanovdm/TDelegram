@@ -48,7 +48,7 @@ _SAFE_NAME_RE = re.compile(r"[^\w.\-]+")
 
 def export_chat(
     client: TelegramClient,
-    chat_ref: str,
+    chat_ref: str | int,
     out_dir: str | Path,
     *,
     since: str | int | None = None,
@@ -412,8 +412,6 @@ class _Writer:
     def kick_media_prefetch(self, file_ids: list[int], start: int, count: int) -> int:
         if count <= 0 or start >= len(file_ids) or not self._media or self._protected:
             return start
-        if count == 1 and start == 0:
-            return start
         batch = file_ids[start : start + count]
         if not batch:
             return start
@@ -468,10 +466,14 @@ class _Writer:
         fallback = f"{found.get('kind', 'file')}{Path(source).suffix}"
         name = safe_name(found.get("file_name") or fallback)
         target = self._out / MEDIA / f"{record['message_id']}-{name}"
-        if not self._media_dir_ready:
-            target.parent.mkdir(exist_ok=True)
-            self._media_dir_ready = True
-        shutil.copyfile(source, target)
+        try:
+            if not self._media_dir_ready:
+                target.parent.mkdir(exist_ok=True)
+                self._media_dir_ready = True
+            shutil.copyfile(source, target)
+        except OSError as exc:
+            record["media_error"] = str(exc)
+            return
         record["media_path"] = str(target.relative_to(self._out))
         self.media_saved += 1
 

@@ -1071,3 +1071,78 @@ def test_a_401_in_call_batch_invalidates_the_cached_client(
     assert payload(call(server, "auth_status"))["authorized"] is False
     assert len(opened) == 2
 
+
+def test_a_401_in_call_batch_tolerant_invalidates_the_cached_client(
+    transport: FakeTransport, client: TelegramClient
+) -> None:
+    transport.add_simple_response("getChat", {"@type": "chat", "id": 42, "title": "General"})
+    transport.add_simple_response(
+        "getChatHistory",
+        {
+            "@type": "messages",
+            "messages": [_message(1, "hi")],
+        },
+    )
+    transport.add_simple_response(
+        "getUser", {"@type": "error", "code": 401, "message": "AUTH_KEY_UNREGISTERED"}
+    )
+    opened: list[int] = []
+    released: list[int] = []
+
+    def opener(ctx: Ctx) -> Any:
+        opened.append(1)
+        if len(opened) == 1:
+            return client, lambda: released.append(1)
+        raise NotAuthorized(
+            {"@type": "authorizationStateWaitPhoneNumber", "needs": "a phone number"}
+        )
+
+    server = build_server(ClientSession(Ctx(), opener=opener), READ_ONLY)
+    failed = call(server, "get_chat_history", chat="42", limit=5)
+    assert failed.is_error and payload(failed)["error"]["code"] == 401
+    assert released == [1]
+    assert payload(call(server, "auth_status"))["authorized"] is False
+    assert len(opened) == 2
+
+
+def test_mark_chat_read_closes_opened_chat(
+    world: FakeTransport, client: TelegramClient
+) -> None:
+    server = server_for(client, WRITES)
+    done = payload(call(server, "mark_chat_read", chat="42", confirm=True))
+    assert done["marked"] is True
+    methods = sent(world)
+    assert "openChat" in methods and "closeChat" in methods
+    assert methods.index("openChat") < methods.index("viewMessages") < methods.index("closeChat")
+
+
+def test_download_media_returns_normalized_file_record(
+    world: FakeTransport, client: TelegramClient
+) -> None:
+    document = _message(9)
+    document["content"] = {
+        "@type": "messageDocument",
+        "document": {
+            "@type": "document",
+            "file_name": "a.txt",
+            "mime_type": "text/plain",
+            "document": {"@type": "file", "id": 5, "size": 3},
+        },
+        "caption": {"@type": "formattedText", "text": "", "entities": []},
+    }
+    world.add_simple_response("getMessage", document)
+    world.add_simple_response(
+        "downloadFile",
+        {
+            "@type": "file",
+            "id": 5,
+            "size": 3,
+            "local": {"@type": "localFile", "path": "/tmp/a.txt", "is_downloading_completed": True},
+        },
+    )
+    done = payload(call(server_for(client), "download_media", chat="42", message_id=9))
+    assert done["file_id"] == 5
+    assert done["path"] == "/tmp/a.txt"
+    assert done["completed"] is True
+
+

@@ -163,10 +163,10 @@ it. Four rules keep it from becoming a second, weaker gate:
   are the boundary.
 - stdout is the protocol. Nothing in the module prints or prompts, and a profile that is not
   logged in is reported (`NotAuthorized`), never logged into.
-- `VISIBLE_READS` are methods the registry calls reads whose effect other people can see
-  (read receipts, story views, ad impressions). The gate will not stop them, so
-  `mark_chat_read` and the raw `tdelegram_call` check them by hand. A new tool that calls
-  one must do the same.
+- Methods whose effect other people can see (read receipts like `viewMessages`, story views
+  like `openStory`, sponsored-chat/ad impressions) are classified as `write` in the shared
+  `methods.json` registry, so `TelegramClient.call()` gates them identically across library,
+  CLI, and MCP without a separate MCP-only allowlist.
 
 The module has no `from __future__ import annotations`: the SDK reads each tool's signature
 at runtime and the tools are closures. Tools are plain `def`, which the SDK runs on a worker

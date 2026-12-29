@@ -1201,3 +1201,187 @@ def test_promote_reports_a_title_that_failed_after_promotion() -> None:
         assert result["promotion"]["@type"] == "ok"
     finally:
         client.close()
+
+
+def test_chats_resolve_int_fetches_full_chat_while_resolve_id_is_zero_rpc() -> None:
+    from tdelegram.api import chats
+
+    client, transport = _client_with(
+        getChat={
+            "@type": "chat",
+            "id": -10077,
+            "title": "Real Group",
+            "type": {"@type": "chatTypeSupergroup", "supergroup_id": 77, "is_channel": False},
+        },
+        getSupergroup={"@type": "supergroup", "id": 77, "member_count": 42},
+    )
+    try:
+        assert chats.resolve_id(client, -10077) == -10077
+        assert not transport.sent
+        record = chats.info(client, -10077)
+        assert record["title"] == "Real Group"
+        assert record["member_count"] == 42
+    finally:
+        client.close()
+
+
+def test_inbox_validates_limits_and_seeds_channel_title() -> None:
+    from tdelegram.api import inbox
+
+    client, transport = _client_with(
+        getChats={"@type": "chats", "chat_ids": [-1001]},
+        getChat={
+            "@type": "chat",
+            "id": -1001,
+            "title": "News",
+            "unread_count": 1,
+            "last_read_inbox_message_id": 0,
+            "notification_settings": {"use_default_mute_for": False, "mute_for": 0},
+        },
+        getChatHistory={
+            "@type": "messages",
+            "messages": [
+                {
+                    "@type": "message",
+                    "id": 10,
+                    "chat_id": -1001,
+                    "sender_id": {"@type": "messageSenderChat", "chat_id": -1001},
+                    "is_outgoing": False,
+                    "content": {
+                        "@type": "messageText",
+                        "text": {"@type": "formattedText", "text": "hello", "entities": []},
+                    },
+                }
+            ],
+        },
+    )
+    try:
+        with pytest.raises(ValueError, match="positive"):
+            list(inbox.unread_chats(client, maximum=0))
+        with pytest.raises(ValueError, match="positive"):
+            list(inbox.iter_unread(client, chats=0))
+        with pytest.raises(ValueError, match="positive"):
+            list(inbox.iter_unread(client, per_chat=0))
+        items = list(inbox.iter_unread(client, chats=5, per_chat=5))
+        assert len(items) == 1 and items[0]["sender_name"] == "News"
+        # Only the initial unread_chats getChat call — SenderNames used the seeded title.
+        assert [r["@type"] for _, r in transport.sent].count("getChat") == 1
+    finally:
+        client.close()
+
+
+def test_message_watch_concurrent_offer_and_seed_is_thread_safe_and_validates_args() -> None:
+    import threading
+
+    from tdelegram.api import updates
+
+    client, transport = _client_with()
+    try:
+        with pytest.raises(ValueError, match="positive"):
+            list(updates.watch_messages(client, count=0))
+        with pytest.raises(ValueError, match="positive"):
+            list(updates.watch_messages(client, timeout=0))
+        with pytest.raises(ValueError, match="Invalid match pattern"):
+            list(updates.watch_messages(client, pattern="([unclosed"))
+
+        with updates.MessageWatch(client) as watch:
+            errors: list[BaseException] = []
+
+            def _hammer(offset: int) -> None:
+                try:
+                    for i in range(100):
+                        watch._offer(
+                            {
+                                "@type": "updateNewMessage",
+                                "message": {"chat_id": 1, "id": offset + i},
+                            }
+                        )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=_hammer, args=(0,)),
+                threading.Thread(target=_hammer, args=(0,)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            assert not errors
+            collected = []
+            while (ev := watch.next(timeout=0)) is not None:
+                collected.append(ev["message"]["id"])
+            assert sorted(collected) == list(range(100))
+    finally:
+        client.close()
+
+
+def test_sender_names_prefetch_preserves_lru_and_skips_invalid_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tdelegram.api import users
+
+    monkeypatch.setattr(users, "SENDER_CACHE_SIZE", 2)
+    client, transport = _client_with()
+    transport.add_response(
+        lambda r: r.get("@type") == "getUser",
+        lambda r: {"@type": "user", "id": r["user_id"], "first_name": f"U{r['user_id']}"},
+    )
+    try:
+        names = users.SenderNames(client)
+        # Fill cache with U1 (oldest) then U2 (newest).
+        names.prefetch(
+            [
+                {"sender_id": {"@type": "messageSenderUser", "user_id": 1}},
+                {"sender_id": {"@type": "messageSenderUser", "user_id": 2}},
+            ]
+        )
+        # Next page mentions U1 (already cached!) and U3 (new), plus a bad non-int sender.
+        # Touching U1 keeps it as MRU so U2 is evicted instead of U1.
+        names.prefetch(
+            [
+                {"sender_id": {"@type": "messageSenderUser", "user_id": 1}},
+                {"sender_id": {"@type": "messageSenderUser", "user_id": 3}},
+                {"sender_id": {"@type": "messageSenderUser", "user_id": None}},
+                {"sender_id": {"@type": "messageSenderChat", "chat_id": True}},
+            ]
+        )
+        calls_before = len(transport.sent)
+        assert names({"@type": "messageSenderUser", "user_id": 1}) == "U1"
+        assert names({"@type": "messageSenderUser", "user_id": 3}) == "U3"
+        assert len(transport.sent) == calls_before
+    finally:
+        client.close()
+
+
+def test_resolve_user_id_search_users_errors_and_dates_edge_cases() -> None:
+    from tdelegram.api import messages, proxies, users
+    from tdelegram.dates import parse_date, parse_future
+    from tdelegram.errors import FloodWait, from_td_error
+
+    err = from_td_error({"code": 400, "message": "retry_after 9"}, "getMe")
+    assert isinstance(err, FloodWait) and err.retry_after == 9
+
+    with pytest.raises(ValueError, match="out of range"):
+        parse_date("9999999999w")
+    with pytest.raises(ValueError, match="out of range"):
+        parse_future("9999999999w")
+
+    client, transport = _client_with(
+        searchPublicChat={"@type": "error", "code": 400, "message": "USERNAME_INVALID"}
+    )
+    try:
+        # "--123" and superscript "²" must not be accepted as integer user IDs.
+        with pytest.raises(Exception):  # noqa: B017
+            users.resolve_user_id(client, "--123")
+        with pytest.raises(Exception):  # noqa: B017
+            users.resolve_user_id(client, "²")
+        with pytest.raises(ValueError, match="positive"):
+            users.search_users(client, "ada", limit=0)
+        with pytest.raises(ValueError, match="positive"):
+            messages.send(client, 1, "hi", timeout=0, allow_write=True)
+        with pytest.raises(ValueError, match="positive"):
+            proxies.check_proxy(client, 1, timeout=0)
+    finally:
+        client.close()
+

@@ -66,6 +66,10 @@ def unread_chats(
     account, because a mention is exactly what muting is not meant to hide.
     """
     scopes = ("main", "archive") if scope == "all" else (scope,)
+    if scope not in ("main", "archive", "all"):
+        raise ValueError(f"Unknown chat scope {scope!r}; use main, archive, or all.")
+    if maximum is not None and maximum <= 0:
+        raise ValueError(f"maximum must be positive, got {maximum!r}.")
     mutes = MuteRules(client)
     seen: set[int] = set()
     found = 0
@@ -114,9 +118,13 @@ def iter_unread_for_chat(
     names: SenderNames,
 ) -> Iterator[dict[str, Any]]:
     """Unread incoming messages for one chat, oldest first, with sender prefetch."""
+    if per_chat <= 0:
+        raise ValueError(f"per_chat must be positive, got {per_chat!r}.")
     chat_id = int(chat["id"])
     last_read = int(chat.get("last_read_inbox_message_id") or 0)
     wanted = min(per_chat, int(chat.get("unread_count") or 0))
+    if wanted <= 0:
+        return
 
     def _read_already(message: dict[str, Any], last_read: int = last_read) -> bool:
         mid = message.get("id")
@@ -129,8 +137,9 @@ def iter_unread_for_chat(
         newest_first.append(message)
         if len(newest_first) >= wanted:
             break
-    names.prefetch(newest_first)
     title = chat.get("title")
+    names.seed_chat(chat_id, title)
+    names.prefetch(newest_first)
     unread_count = chat.get("unread_count")
     for message in reversed(newest_first):
         record = names.label(normalize.message_record(message))
@@ -153,6 +162,10 @@ def iter_unread(
     ones a reply would answer. Each record carries `chat_title` and the chat's
     `unread_count` so a digest can say how much it left out.
     """
+    if chats is not None and chats <= 0:
+        raise ValueError(f"chats must be positive, got {chats!r}.")
+    if per_chat <= 0:
+        raise ValueError(f"per_chat must be positive, got {per_chat!r}.")
     names = SenderNames(client)
     for chat in unread_chats(client, scope=scope, include_muted=include_muted, maximum=chats):
         yield from iter_unread_for_chat(client, chat, per_chat=per_chat, names=names)

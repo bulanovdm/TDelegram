@@ -22,7 +22,7 @@ def _format_record(record: dict[str, Any], fmt: str) -> str:
 def emit(record: dict[str, Any], *, fmt: str = "jsonl", out: str | None = None) -> None:
     payload = _format_record(record, fmt)
     if out:
-        with open(out, "w" if fmt == "json" else "a", encoding="utf-8") as handle:
+        with open(data_file(out), "w" if fmt == "json" else "a", encoding="utf-8") as handle:
             handle.write(payload + "\n")
     else:
         print(payload, flush=True)
@@ -36,7 +36,7 @@ def emit_many(
         # long or unbounded stream emits live instead of buffering whole,
         # and to a file truncated first -- appending pretty-printed objects
         # produced neither JSON nor JSONL, just an unreadable file.
-        handle = open(out, "w", encoding="utf-8") if out else sys.stdout
+        handle = open(data_file(out), "w", encoding="utf-8") if out else sys.stdout
         try:
             handle.write("[")
             handle.flush()
@@ -53,7 +53,7 @@ def emit_many(
                 handle.close()
         return
     if out:
-        with open(out, "a", encoding="utf-8") as handle:
+        with open(data_file(out), "a", encoding="utf-8") as handle:
             for record in records:
                 handle.write(_format_record(record, fmt) + "\n")
         return

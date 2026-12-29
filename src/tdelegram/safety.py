@@ -51,6 +51,9 @@ def _nonzero(value: Any) -> bool:
     return value is not None and value != 0
 
 
+_MAX_SPEND_SCAN_DEPTH = 32
+
+
 def _spend_trigger(method: str, params: dict[str, Any] | None) -> str | None:
     """Why this particular request spends, or None when it does not.
 
@@ -64,8 +67,8 @@ def _spend_trigger(method: str, params: dict[str, Any] | None) -> str | None:
         return None
 
     def walk(value: Any, depth: int) -> str | None:
-        if depth > 6:
-            return None
+        if depth > _MAX_SPEND_SCAN_DEPTH:
+            return "request nesting exceeds spend-inspection depth"
         if isinstance(value, dict):
             if value.get("@type") == "inputMessagePaidMedia":
                 stars = value.get("star_count")
@@ -145,7 +148,7 @@ _SECRET_KEYS = frozenset({"code", "recovery_code", "new_hint"})
 
 
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+(?::[^/\s:@]*)?@"
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+(?::[^/\s@]*)?@"
 )
 _QUERY_SECRET_RE = re.compile(
     r"([?&](?:secret|pass|password|token|api_hash|key)=)[^&\s'\"]+",

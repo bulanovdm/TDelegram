@@ -28,6 +28,8 @@ def download(
     registry is what decides. Granting permission here would silently survive a
     reclassification.
     """
+    if timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout!r}.")
     if not wait_for_completion:
         return client.call(
             "downloadFile",
@@ -35,22 +37,28 @@ def download(
             timeout=timeout,
         )
     # Subscribe to updateFile before starting the download so completion wakes
-    # immediately without polling getFile. Keep a bounded fallback getFile poll
-    # for cases/fakes that do not push updateFile.
+    # immediately without polling getFile. Keep a progressive fallback getFile
+    # poll for cases/fakes that do not push updateFile, suppressed whenever
+    # updateFile progress events are actively arriving.
     completed_file: dict[str, Any] | None = None
+    latest_file: dict[str, Any] | None = None
     done_event = threading.Event()
+    progress_event = threading.Event()
 
     def _on_file(event: dict[str, Any]) -> None:
-        nonlocal completed_file
+        nonlocal completed_file, latest_file
         if event.get("@type") != "updateFile":
             return
         file_obj = event.get("file")
         if not isinstance(file_obj, dict) or file_obj.get("id") != file_id:
             return
+        latest_file = file_obj
+        progress_event.set()
         if (file_obj.get("local") or {}).get("is_downloading_completed"):
             completed_file = file_obj
             done_event.set()
 
+    deadline = time.monotonic() + timeout
     subscription = client.on_update(_on_file)
     try:
         result = client.call(
@@ -62,34 +70,42 @@ def download(
         # bytes are still arriving. Wait until TDLib confirms completion, and
         # say so plainly when the deadline passes -- returning a partial file as
         # downloaded is how a truncated export looked complete.
-        deadline = time.monotonic() + timeout
         current = result
+        poll_interval = 0.2
         while True:
+            if completed_file is not None:
+                return completed_file
             local = (current.get("local") or {}) if isinstance(current, dict) else {}
             if local.get("is_downloading_completed"):
                 return current
-            if completed_file is not None:
-                return completed_file
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                diag = (latest_file or current).get("local") or {}
                 raise TelegramTimeoutError(
                     f"Downloading file {file_id} did not complete within {timeout:g}s "
-                    f"(is_downloading_active={local.get('is_downloading_active')}, "
-                    f"is_downloading_completed={local.get('is_downloading_completed')}). "
+                    f"(is_downloading_active={diag.get('is_downloading_active')}, "
+                    f"is_downloading_completed={diag.get('is_downloading_completed')}). "
                     "No complete file is available at the reported path."
                 )
-            done_event.wait(timeout=min(0.2, remaining))
+            done_event.wait(timeout=min(poll_interval, remaining))
             if completed_file is not None:
                 return completed_file
+            if progress_event.is_set():
+                progress_event.clear()
+                if latest_file is not None:
+                    current = latest_file
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                diag = (latest_file or current).get("local") or {}
                 raise TelegramTimeoutError(
                     f"Downloading file {file_id} did not complete within {timeout:g}s "
-                    f"(is_downloading_active={local.get('is_downloading_active')}, "
-                    f"is_downloading_completed={local.get('is_downloading_completed')}). "
+                    f"(is_downloading_active={diag.get('is_downloading_active')}, "
+                    f"is_downloading_completed={diag.get('is_downloading_completed')}). "
                     "No complete file is available at the reported path."
                 )
             current = client.call("getFile", {"file_id": file_id}, timeout=max(0.1, remaining))
+            poll_interval = min(2.0, poll_interval * 2.0)
     finally:
         subscription.unsubscribe()
 
@@ -236,7 +252,9 @@ def wait_for_send(
             return {"status": "sent", "message": event.get("message") or {}}
         if etype == "updateMessageSendFailed" and _is_ours(event, pending_message_id, chat_id):
             return {"status": "failed", "error": event.get("error")}
-        if _permanent_deletion(event, chat_id) and pending_message_id in event["message_ids"]:
+        if _permanent_deletion(event, chat_id) and pending_message_id in (
+            event.get("message_ids") or []
+        ):
             return {
                 "status": "failed",
                 "error": {"code": 0, "message": "Message permanently deleted before delivery."},
@@ -366,8 +384,10 @@ def unsent_in_chat(client: TelegramClient, chat_id: int, *, scan: int = 50) -> l
     at a time: TDLib may answer with fewer messages than asked for while more
     are there. A courtesy check, so a failure to read it is no news.
     """
+    if scan < 1:
+        raise ValueError(f"scan must be positive, got {scan!r}.")
     stuck: list[dict[str, Any]] = []
-    pages = history_pages(client, chat_id, limit=scan, only_local=True)
+    pages = history_pages(client, chat_id, limit=min(scan, 100), only_local=True)
     try:
         for message in paginate(pages, maximum=scan):
             state = sending_state_of(message)

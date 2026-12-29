@@ -235,6 +235,8 @@ def check_proxy(
 
     Not named test_proxy: pytest would collect it from any test that imports it.
     """
+    if timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout!r}.")
     return client.call(
         "testProxy",
         {"proxy": stored_proxy(client, proxy_id), "dc_id": dc_id, "timeout": timeout},

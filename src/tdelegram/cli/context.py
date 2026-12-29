@@ -19,7 +19,7 @@ from tdelegram.auth import (
 )
 from tdelegram.cli.output import emit, error_envelope, warn
 from tdelegram.client import TelegramClient
-from tdelegram.config import SessionLock, default_base_dir, discover_library
+from tdelegram.config import SessionLock, default_base_dir, discover_library, ensure_private_dir
 from tdelegram.errors import (
     ConfirmationRequired,
     DestructiveConfirmationRequired,
@@ -107,12 +107,18 @@ def make_client(
     return client, lock
 
 
-def ensure_login(client: TelegramClient, ctx: Ctx) -> None:
-    profile_dir: Path = getattr(client, "_profile_dir", base_dir(ctx) / "profiles" / ctx.profile)
+def _prepare_profile_dirs(profile_dir: Path) -> tuple[Path, Path]:
+    ensure_private_dir(profile_dir)
     db_dir = profile_dir / "tdlib"
     files_dir = profile_dir / "files"
-    db_dir.mkdir(parents=True, exist_ok=True)
-    files_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(db_dir)
+    ensure_private_dir(files_dir)
+    return db_dir, files_dir
+
+
+def ensure_login(client: TelegramClient, ctx: Ctx) -> None:
+    profile_dir: Path = getattr(client, "_profile_dir", base_dir(ctx) / "profiles" / ctx.profile)
+    db_dir, files_dir = _prepare_profile_dirs(profile_dir)
     provider = ConsoleCredentialProvider(
         base_dir=getattr(client, "_base_dir", None),
         profile_dir=profile_dir,
@@ -158,16 +164,17 @@ def open_profile(ctx: Ctx, client: TelegramClient) -> dict[str, Any]:
     database is open, whether or not the account is logged in.
     """
     profile_dir: Path = getattr(client, "_profile_dir", base_dir(ctx) / "profiles" / ctx.profile)
+    db_dir, files_dir = _prepare_profile_dirs(profile_dir)
     provider = NonInteractiveCredentialProvider(
         base_dir=getattr(client, "_base_dir", None),
         profile_dir=profile_dir,
-        database_directory=profile_dir / "tdlib",
+        database_directory=db_dir,
     )
     return current_state(
         client,
         provider,
-        database_directory=str(profile_dir / "tdlib"),
-        files_directory=str(profile_dir / "files"),
+        database_directory=str(db_dir),
+        files_directory=str(files_dir),
     )
 
 
@@ -323,12 +330,7 @@ def handle_errors(func: Any) -> Any:
         except SystemExit:
             raise
         except ConfirmationRequired as exc:
-            warn(
-                json.dumps(
-                    {"confirmation_required": {"method": exc.method, "verdict": exc.verdict}},
-                    indent=2,
-                )
-            )
+            show_preview(exc)
             warn("Preview only: re-run with --yes to perform.")
             raise SystemExit(2) from None
         except TelegramError as exc:

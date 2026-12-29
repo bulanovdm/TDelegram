@@ -141,6 +141,10 @@ OVERRIDES: dict[str, tuple[str, str]] = {
     "transferChatOwnership": ("destructive", "hands the chat to another account; irreversible"),
     "setUsername": ("destructive", "frees the old username for anyone to claim"),
     "setSupergroupUsername": ("destructive", "frees the old public link for anyone to claim"),
+    "setBusinessAccountUsername": (
+        "destructive",
+        "frees the old business username for anyone to claim",
+    ),
     "disableAllSupergroupUsernames": ("destructive", "releases every public link at once"),
     # The general member setter can ban, which is what banChatMember does. If
     # this stayed a write it would be a way around that confirmation, so the
@@ -150,6 +154,10 @@ OVERRIDES: dict[str, tuple[str, str]] = {
     # Revoking access others are relying on.
     "disconnectWebsite": ("destructive", "revokes a website login"),
     "disconnectAllWebsites": ("destructive", "revokes every website login at once"),
+    "getManagedBotToken": (
+        "destructive",
+        "can irreversibly revoke a managed bot's token and exposes bot credentials",
+    ),
     # Credentials.
     "setPassword": ("destructive", "changes or removes 2-step verification"),
     "recoverPassword": ("destructive", "replaces the 2FA password via recovery"),
@@ -160,6 +168,10 @@ OVERRIDES: dict[str, tuple[str, str]] = {
     "setDefaultMessageAutoDeleteTime": ("destructive", "schedules irreversible message deletion"),
     # One-way conversions and exposures.
     "toggleSupergroupIsBroadcastGroup": ("destructive", "upgrade to broadcast group is one-way"),
+    "upgradeBasicGroupChatToSupergroupChat": (
+        "destructive",
+        "upgrade from basic group to supergroup is one-way",
+    ),
     "toggleSupergroupIsAllHistoryAvailable": (
         "destructive",
         "exposes past history to new members; cannot be unseen",

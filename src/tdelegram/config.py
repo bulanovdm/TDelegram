@@ -65,6 +65,7 @@ def discover_library(explicit: str = "", config_value: str = "") -> str:
             "/usr/local/lib/libtdjson.so",
             "/usr/lib/libtdjson.so",
             "/usr/lib/x86_64-linux-gnu/libtdjson.so",
+            "/usr/lib/aarch64-linux-gnu/libtdjson.so",
         ]
     elif system == "Windows":
         candidates = ["tdjson.dll", "libtdjson.dll"]
@@ -75,6 +76,15 @@ def discover_library(explicit: str = "", config_value: str = "") -> str:
     raise RuntimeError(
         f"Could not find libtdjson. Tried find_library and {candidates}. Hint: {hint}."
     )
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create `path` and tighten it to owner-only (0700) permissions."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
 
 
 class SessionLock:
@@ -88,7 +98,7 @@ class SessionLock:
     def acquire(self) -> None:
         import fcntl
 
-        self.session_dir.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.session_dir)
         fd = os.open(str(self.lockfile), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

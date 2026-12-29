@@ -534,3 +534,158 @@ def test_transcribe_uses_scoped_subscription_and_skips_extra_lookups(
     assert sent_methods.count("getChat") == 1
     assert "getUser" not in sent_methods
 
+
+def test_download_suppresses_get_file_polling_while_progress_updates_arrive(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    transport.add_simple_response(
+        "downloadFile",
+        {
+            "@type": "file",
+            "id": 9,
+            "local": {
+                "path": "/tmp/partial.bin",
+                "is_downloading_active": True,
+                "is_downloading_completed": False,
+            },
+        },
+    )
+
+    def _emit_progress() -> None:
+        for downloaded in (100, 200):
+            time.sleep(0.1)
+            transport.add_update(
+                {
+                    "@type": "updateFile",
+                    "file": {
+                        "@type": "file",
+                        "id": 9,
+                        "local": {
+                            "path": "/tmp/partial.bin",
+                            "downloaded_size": downloaded,
+                            "is_downloading_active": True,
+                            "is_downloading_completed": False,
+                        },
+                    },
+                },
+                client_id=client.client_id,
+            )
+        time.sleep(0.1)
+        transport.add_update(
+            {
+                "@type": "updateFile",
+                "file": {
+                    "@type": "file",
+                    "id": 9,
+                    "local": {
+                        "path": "/tmp/done.bin",
+                        "is_downloading_active": False,
+                        "is_downloading_completed": True,
+                    },
+                },
+            },
+            client_id=client.client_id,
+        )
+
+    worker = threading.Thread(target=_emit_progress, daemon=True)
+    worker.start()
+    result = media_api.download(client, 9, timeout=5.0)
+    worker.join(timeout=2.0)
+    assert result["local"]["path"] == "/tmp/done.bin"
+    assert not any(req.get("@type") == "getFile" for _, req in transport.sent)
+
+
+def test_download_and_upload_and_transcribe_reject_nonpositive_timeout(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        media_api.download(client, 9, timeout=0)
+    with pytest.raises(ValueError, match="positive"):
+        media_api.upload(client, "1", "/tmp/a.pdf", timeout=0, allow_write=True)
+    with pytest.raises(ValueError, match="positive"):
+        media_api.transcribe(client, "1", 55, timeout=0, allow_write=True)
+    assert not transport.sent
+
+
+def test_wait_for_send_tolerates_permanent_deletion_without_message_ids(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    from tdelegram.files import wait_for_send
+
+    transport.add_update(
+        {
+            "@type": "updateDeleteMessages",
+            "chat_id": CHAT_ID,
+            "is_permanent": True,
+            "from_cache": False,
+        },
+        client_id=client.client_id,
+    )
+    transport.add_update(
+        {
+            "@type": "updateMessageSendSucceeded",
+            "old_message_id": 7,
+            "message": {"@type": "message", "id": 99, "chat_id": CHAT_ID},
+        },
+        client_id=client.client_id,
+    )
+    outcome = wait_for_send(client, 7, CHAT_ID, timeout=2.0)
+    assert outcome["status"] == "sent" and outcome["message"]["id"] == 99
+
+
+def test_unsent_in_chat_caps_page_limit_for_large_scan(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    from tdelegram.files import unsent_in_chat
+
+    transport.add_simple_response("getChatHistory", {"@type": "messages", "messages": []})
+    assert unsent_in_chat(client, CHAT_ID, scan=250) == []
+    hist_req = next(r for _, r in transport.sent if r.get("@type") == "getChatHistory")
+    assert hist_req["limit"] == 100
+    with pytest.raises(ValueError, match="positive"):
+        unsent_in_chat(client, CHAT_ID, scan=0)
+
+
+def test_transcribe_maps_speech_error_through_from_td_error(
+    client: TelegramClient, transport: FakeTransport
+) -> None:
+    from tdelegram.errors import TelegramError
+
+    transport.add_simple_response("getChat", {"@type": "chat", "id": CHAT_ID})
+    transport.add_simple_response(
+        "getMessage",
+        {
+            "@type": "message",
+            "id": 55,
+            "chat_id": CHAT_ID,
+            "content": {"@type": "messageVoiceNote", "voice_note": {"voice": {"id": 12}}},
+        },
+    )
+
+    def _recognize(request: dict[str, Any]) -> dict[str, Any]:
+        transport.add_update(
+            {
+                "@type": "updateMessageContent",
+                "chat_id": CHAT_ID,
+                "message_id": 55,
+                "new_content": {
+                    "@type": "messageVoiceNote",
+                    "voice_note": {
+                        "speech_recognition_result": {
+                            "@type": "speechRecognitionResultError",
+                            "error": {"@type": "error", "code": 406, "message": "SECRET_406_TEXT"},
+                        }
+                    },
+                },
+            },
+            client_id=client.client_id,
+        )
+        return {"@type": "ok"}
+
+    transport.add_response(lambda r: r.get("@type") == "recognizeSpeech", _recognize)
+    with pytest.raises(TelegramError) as exc_info:
+        media_api.transcribe(client, "1", 55, allow_write=True, timeout=5.0)
+    assert exc_info.value.code == 406
+    assert "SECRET_406_TEXT" not in exc_info.value.message
+
+

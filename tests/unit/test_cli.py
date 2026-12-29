@@ -2508,3 +2508,36 @@ def test_msg_delete_mine_and_media_upload_resolve_chat_once(cli: FakeTransport) 
     assert upload_res.exit_code == 2
     assert _sent(cli).count("searchPublicChat") == 1
 
+
+def test_cli_rejects_nonpositive_watch_count_and_timeouts(cli: FakeTransport) -> None:
+    assert runner.invoke(cli_main.app, ["watch", "--count", "0"]).exit_code == 2
+    assert (
+        runner.invoke(
+            cli_main.app, ["msg", "transcribe", "--chat", "1", "--id", "1", "--timeout", "0"]
+        ).exit_code
+        == 2
+    )
+    assert runner.invoke(cli_main.app, ["proxy", "check", "1", "--timeout", "0"]).exit_code == 2
+
+
+def test_cli_rejects_unknown_scope_on_chat_list_and_inbox(cli: FakeTransport) -> None:
+    chat_res = runner.invoke(cli_main.app, ["chat", "list", "--scope", "archived"])
+    assert chat_res.exit_code == 1
+    assert "Unknown chat scope" in chat_res.stdout
+    inbox_res = runner.invoke(cli_main.app, ["inbox", "--scope", "archived"])
+    assert inbox_res.exit_code == 1
+    assert "Unknown chat scope" in inbox_res.stdout
+
+
+def test_emit_expands_tilde_in_output_path(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tdelegram.cli.output import emit, emit_many
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    emit({"ok": True}, fmt="jsonl", out="~/single.jsonl")
+    emit_many([{"n": 1}, {"n": 2}], fmt="json", out="~/many.json")
+    assert json.loads((tmp_path / "single.jsonl").read_text(encoding="utf-8")) == {"ok": True}
+    assert json.loads((tmp_path / "many.json").read_text(encoding="utf-8")) == [{"n": 1}, {"n": 2}]
+
+

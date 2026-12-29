@@ -394,3 +394,63 @@ def test_media_prefetch_downloads_only_eligible_in_range_files(
     first_line = (out / export.MESSAGES).read_text(encoding="utf-8").splitlines()[0]
     assert ": " not in first_line
 
+
+def test_export_chat_with_int_id_fetches_chat_and_enforces_protected_content(
+    client: TelegramClient, transport: FakeTransport, tmp_path: Path
+) -> None:
+    history = History(transport, 0, has_protected_content=True)
+    transport.add_simple_response(
+        "getChat",
+        {
+            "@type": "chat",
+            "id": CHAT_ID,
+            "title": "Archive me",
+            "type": {"@type": "chatTypeSupergroup", "supergroup_id": 1234},
+            "has_protected_content": True,
+        },
+    )
+    history.add(
+        1,
+        content={
+            "@type": "messageDocument",
+            "document": {"file_name": "secret.pdf", "document": {"id": 99}},
+        },
+    )
+    out = tmp_path / "protected-int"
+    summary = export.export_chat(client, CHAT_ID, out, media=True)
+    assert summary["media_saved"] == 0 and summary["media_skipped"] == 1
+    assert not any(req.get("@type") == "downloadFile" for _, req in transport.sent)
+    chat_json = json.loads((out / export.CHAT).read_text(encoding="utf-8"))
+    assert chat_json["has_protected_content"] is True
+    assert chat_json["title"] == "Archive me"
+
+
+def test_export_records_media_error_when_copyfile_raises_oserror(
+    client: TelegramClient, transport: FakeTransport, tmp_path: Path
+) -> None:
+    history = History(transport, 0)
+    history.add(
+        1,
+        content={
+            "@type": "messageDocument",
+            "document": {"file_name": "gone.bin", "document": {"id": 77}},
+        },
+    )
+    transport.add_simple_response(
+        "downloadFile",
+        {
+            "@type": "file",
+            "id": 77,
+            "local": {
+                "path": str(tmp_path / "does-not-exist.bin"),
+                "is_downloading_completed": True,
+            },
+        },
+    )
+    out = tmp_path / "evicted"
+    summary = export.export_chat(client, "archive", out, media=True, media_prefetch=0)
+    assert summary["written"] == 1 and summary["media_saved"] == 0
+    saved = json.loads((out / export.MESSAGES).read_text(encoding="utf-8").splitlines()[0])
+    assert "media_error" in saved
+
+

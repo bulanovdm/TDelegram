@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from copy import deepcopy
@@ -12,6 +13,7 @@ from typing import Any
 
 from tdelegram import safety
 from tdelegram.errors import (
+    AuthError,
     FloodWait,
     RetryPolicy,
     TelegramError,
@@ -26,17 +28,20 @@ from tdelegram.transport import Transport
 UpdateHandler = Callable[[dict[str, Any]], None]
 
 _IMMUTABLE_SCALARS = (str, int, float, bool, type(None))
+_MAX_SNAPSHOT_DEPTH = 64
 
 
-def _snapshot(value: Any) -> Any:
+def _snapshot(value: Any, depth: int = 0) -> Any:
     """Fast recursive copy for JSON-like request trees, falling back to deepcopy."""
+    if depth > _MAX_SNAPSHOT_DEPTH:
+        raise ValueError(f"Request nesting exceeds maximum depth ({_MAX_SNAPSHOT_DEPTH}).")
     kind = type(value)
     if kind is dict:
-        return {k: _snapshot(v) for k, v in value.items()}
+        return {k: _snapshot(v, depth + 1) for k, v in value.items()}
     if kind is list:
-        return [_snapshot(v) for v in value]
+        return [_snapshot(v, depth + 1) for v in value]
     if kind is tuple:
-        return tuple(_snapshot(v) for v in value)
+        return tuple(_snapshot(v, depth + 1) for v in value)
     if kind in _IMMUTABLE_SCALARS:
         return value
     return deepcopy(value)
@@ -100,7 +105,7 @@ class TelegramClient:
         self._closed_event = threading.Event()
         # A dormant TDLib instance emits nothing until its first request, so
         # registering here cannot miss an update.
-        self._subscriber.handlers.append(self._remember)
+        self._subscriber.add_handler(self._remember)
 
     @property
     def client_id(self) -> int:
@@ -200,7 +205,9 @@ class TelegramClient:
         request: dict[str, Any],
         first_error: TelegramError,
         effective_timeout: float,
-    ) -> dict[str, Any]:
+        *,
+        already_slept: float = 0.0,
+    ) -> tuple[dict[str, Any], float]:
         err = first_error
         attempt = 0
         waited = 0.0
@@ -212,8 +219,13 @@ class TelegramClient:
                     # few seconds (as this used to) retries into the rate
                     # limit instead of waiting it out. Cumulative wait is
                     # bounded by max_total_wait; beyond it, FloodWait.
-                    sleep_retry(delay)
-                    waited += delay
+                    # For a batch item whose initial FloodWait arrived alongside
+                    # earlier items in the same chunk, subtract sleep already
+                    # elapsed for that chunk's flood window on the first retry.
+                    sleep_for = max(0.0, delay - already_slept) if attempt == 0 else delay
+                    if sleep_for > 0:
+                        sleep_retry(sleep_for)
+                        waited += sleep_for
                     attempt += 1
                     raw = self._loop.call(
                         self._client_id, request, timeout=effective_timeout, copy=False
@@ -221,7 +233,7 @@ class TelegramClient:
                     if raw.get("@type") == "error":
                         err = from_td_error(raw, method)
                         continue
-                    return raw
+                    return raw, waited
             raise err
 
     # -- main entry ----------------------------------------------------
@@ -262,7 +274,8 @@ class TelegramClient:
         if raw.get("@type") == "error":
             err = from_td_error(raw, method)
             if verdict == "read":
-                return self._retry_read(method, request, err, effective_timeout)
+                retried, _ = self._retry_read(method, request, err, effective_timeout)
+                return retried
             raise err
         return raw
 
@@ -293,27 +306,40 @@ class TelegramClient:
         for start in range(0, len(prepared), limit):
             chunk = prepared[start : start + limit]
             in_flight: list[tuple[str, dict[str, Any], str, Future[dict[str, Any]]]] = []
-            idx = 0
             try:
                 for method, req in chunk:
                     extra, future = self._loop.submit(self._client_id, req, copy=False)
                     in_flight.append((method, req, extra, future))
+                # Every request in this chunk is already in flight, so share one
+                # chunk deadline instead of waiting N * effective_timeout when
+                # multiple requests stall.
+                chunk_deadline = time.monotonic() + effective_timeout
+                slept_in_chunk = 0.0
                 for method, req, extra, future in in_flight:
                     try:
-                        raw = self._loop.await_result(extra, future, method, effective_timeout)
-                        idx += 1
+                        remaining = max(0.0, chunk_deadline - time.monotonic())
+                        raw = self._loop.await_result(extra, future, method, remaining)
                         if raw.get("@type") == "error":
                             err = from_td_error(raw, method)
-                            raw = self._retry_read(method, req, err, effective_timeout)
+                            raw, added_sleep = self._retry_read(
+                                method,
+                                req,
+                                err,
+                                effective_timeout,
+                                already_slept=slept_in_chunk,
+                            )
+                            slept_in_chunk += added_sleep
                         results.append(raw)
+                    except AuthError:
+                        # A 401 means the session is dead; never swallow it as None.
+                        raise
                     except TelegramError:
                         if ignore_errors:
                             results.append(None)
                         else:
                             raise
-                idx = len(in_flight)
             finally:
-                for _, _, pending_extra, pending_future in in_flight[idx:]:
+                for _, _, pending_extra, pending_future in in_flight:
                     if not pending_future.done():
                         self._loop.abandon(pending_extra)
         return results
@@ -349,13 +375,10 @@ class TelegramClient:
 
     # -- updates -------------------------------------------------------
     def on_update(self, handler: UpdateHandler) -> Subscription:
-        self._subscriber.handlers.append(handler)
+        self._subscriber.add_handler(handler)
 
         def _off() -> None:
-            try:
-                self._subscriber.handlers.remove(handler)
-            except ValueError:
-                pass
+            self._subscriber.remove_handler(handler)
 
         return Subscription(_off)
 
@@ -385,7 +408,8 @@ class TelegramClient:
 
     def latest_update(self, kind: str) -> dict[str, Any] | None:
         """The most recent update of a kind in REMEMBERED_UPDATES, if one came."""
-        return self._latest.get(kind)
+        with self._latest_cond:
+            return self._latest.get(kind)
 
     def wait_for_latest_update(self, kind: str, timeout: float) -> dict[str, Any] | None:
         """Wait until an update of `kind` has been remembered, or return None on timeout."""

@@ -14,6 +14,8 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+_KEYCHAIN_TIMEOUT = 10.0
+
 
 def _macos_get(service: str, account: str) -> str | None:
     try:
@@ -22,8 +24,9 @@ def _macos_get(service: str, account: str) -> str | None:
             capture_output=True,
             text=True,
             check=False,
+            timeout=_KEYCHAIN_TIMEOUT,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -39,6 +42,7 @@ def _macos_set(service: str, account: str, value: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            timeout=_KEYCHAIN_TIMEOUT,
         )
         _ = delete
         result = subprocess.run(
@@ -47,6 +51,7 @@ def _macos_set(service: str, account: str, value: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            timeout=_KEYCHAIN_TIMEOUT,
         )
         # Older macOS `security` does not accept -w without a value; fall back
         # to stdin-piped form explicitly.
@@ -57,10 +62,11 @@ def _macos_set(service: str, account: str, value: str) -> bool:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=_KEYCHAIN_TIMEOUT,
             )
             return proc.returncode == 0
         return True
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -71,8 +77,9 @@ def _linux_get(service: str, account: str) -> str | None:
             capture_output=True,
             text=True,
             check=False,
+            timeout=_KEYCHAIN_TIMEOUT,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -96,9 +103,10 @@ def _linux_set(service: str, account: str, value: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            timeout=_KEYCHAIN_TIMEOUT,
         )
         return result.returncode == 0
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
@@ -174,9 +182,11 @@ def file_set(base_dir: Path, account: str, value: str) -> None:
     fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        os.write(fd, value.encode("utf-8"))
-    finally:
+    except BaseException:
         os.close(fd)
+        raise
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(value.encode("utf-8"))
 
 
 PromptFn = Callable[[str, bool], str]

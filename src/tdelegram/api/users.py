@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import OrderedDict
 from collections.abc import Iterable
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 from tdelegram import normalize
 from tdelegram.client import TelegramClient
 from tdelegram.errors import TelegramError
+
+_INT_RE = re.compile(r"-?\d+")
 
 # One entry per distinct sender, evicted oldest-first: an export holds a
 # SenderNames for the whole walk, and an uncapped cache made that walk
@@ -50,16 +53,26 @@ class SenderNames:
             kind = sender.get("@type")
             if kind == "messageSenderUser":
                 ident = sender.get("user_id")
+                if not isinstance(ident, int) or isinstance(ident, bool):
+                    continue
                 key = (kind, ident)
-                if key in self._cache or key in missing_set:
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                    continue
+                if key in missing_set:
                     continue
                 missing_set.add(key)
                 missing_keys.append(key)
                 requests.append(("getUser", {"user_id": ident}))
             elif kind == "messageSenderChat":
                 ident = sender.get("chat_id")
+                if not isinstance(ident, int) or isinstance(ident, bool):
+                    continue
                 key = (kind, ident)
-                if key in self._cache or key in missing_set:
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                    continue
+                if key in missing_set:
                     continue
                 missing_set.add(key)
                 missing_keys.append(key)
@@ -115,14 +128,13 @@ def resolve_user_id(client: TelegramClient, user_ref: str) -> int:
     from tdelegram.api.chats import resolve
 
     value = user_ref.strip()
-    if value.lstrip("-").isdigit():
+    if _INT_RE.fullmatch(value):
         return int(value)
     chat = resolve(client, value)
     user_id = (chat.get("type") or {}).get("user_id")
     if not isinstance(user_id, int):
         raise ValueError(f"{user_ref!r} is not a user: it names a group or a channel.")
     return user_id
-
 
 
 def me(client: TelegramClient) -> dict[str, Any]:
@@ -134,7 +146,6 @@ def full_info(client: TelegramClient, user_id: int) -> dict[str, Any]:
 
 
 def search_users(client: TelegramClient, query: str, *, limit: int = 20) -> dict[str, Any]:
+    if limit < 1:
+        raise ValueError(f"limit must be positive, got {limit!r}.")
     return client.call("searchContacts", {"query": query, "limit": limit})
-
-
-# -- contacts ---------------------------------------------------------

@@ -105,6 +105,7 @@ _MARKUP = {
     "textEntityTypeItalic": ("_", "i"),
     "textEntityTypeUnderline": ("__", "u"),
     "textEntityTypeStrikethrough": ("~", "s"),
+    "textEntityTypeSpoiler": ("||", "tg-spoiler"),
     "textEntityTypeCode": ("`", "code"),
     "textEntityTypePre": ("```", "pre"),
 }
@@ -136,6 +137,8 @@ def render_entities(formatted: dict[str, Any], mode: str = "markdown") -> str:
     to Python indices, so an emoji before an entity no longer shifts or
     eats the markup around it.
     """
+    if mode not in ("markdown", "html"):
+        raise ValueError(f"Unknown render mode {mode!r}; use markdown|html.")
     text = str(formatted.get("text", ""))
     entities = formatted.get("entities") or []
     if not entities:
@@ -184,7 +187,11 @@ def render_entities(formatted: dict[str, Any], mode: str = "markdown") -> str:
                 parts.append(_escape_plain(text[cursor:node_start], mode, in_code=in_code))
             idx += 1
             etype = node["type"]
-            node_in_code = in_code or etype in ("textEntityTypeCode", "textEntityTypePre")
+            node_in_code = in_code or etype in (
+                "textEntityTypeCode",
+                "textEntityTypePre",
+                "textEntityTypePreCode",
+            )
             inner, idx = render_span(node_start, node_end, node_in_code, idx)
             if etype == "textEntityTypeTextUrl":
                 url = str((node["entity"].get("type") or {}).get("url", ""))
@@ -192,6 +199,19 @@ def render_entities(formatted: dict[str, Any], mode: str = "markdown") -> str:
                     parts.append(f"[{inner}]({_escape_url_markdown(url)})")
                 else:
                     parts.append(f'<a href="{html.escape(url, quote=True)}">{inner}</a>')
+            elif etype == "textEntityTypePreCode":
+                raw_lang = str((node["entity"].get("type") or {}).get("language", ""))
+                lang = raw_lang.replace("\r", "").replace("\n", "").replace("`", "")
+                if mode == "markdown":
+                    body = inner if inner.endswith("\n") else f"{inner}\n"
+                    parts.append(f"```{lang}\n{body}```")
+                elif lang:
+                    parts.append(
+                        f'<pre><code class="language-{html.escape(lang, quote=True)}">'
+                        f"{inner}</code></pre>"
+                    )
+                else:
+                    parts.append(f"<pre>{inner}</pre>")
             elif etype == "textEntityTypeMention":
                 parts.append(inner)
             elif etype in _MARKUP:

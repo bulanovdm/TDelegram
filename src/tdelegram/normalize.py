@@ -21,14 +21,14 @@ def iso_date(timestamp: Any) -> str | None:
     return None
 
 
-def formatted_text(value: dict[str, Any] | None) -> str:
-    if not value:
+def formatted_text(value: Any) -> str:
+    if not isinstance(value, dict):
         return ""
     return str(value.get("text", ""))
 
 
-def entities_of(value: dict[str, Any] | None) -> list[dict[str, Any]]:
-    if not value:
+def entities_of(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, dict):
         return []
     entities = value.get("entities") or []
     return [e for e in entities if isinstance(e, dict)]
@@ -224,8 +224,10 @@ def reactions_of(message: dict[str, Any]) -> list[dict[str, Any]]:
             label = str(kind.get("emoji", ""))
         elif kind.get("@type") == "reactionTypeCustomEmoji":
             label = f"custom:{kind.get('custom_emoji_id')}"
-        else:
+        elif kind.get("@type") == "reactionTypePaid":
             label = "paid"
+        else:
+            label = str(kind.get("@type") or "unknown")
         found.append({"reaction": label, "count": reaction.get("total_count")})
     return found
 

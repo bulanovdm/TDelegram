@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
@@ -12,6 +13,7 @@ from typing import Any
 from tdelegram import normalize
 from tdelegram.client import TelegramClient
 from tdelegram.errors import TelegramError
+from tdelegram.loop import _BoundedUpdateQueue
 
 _SEEN_CACHE_SIZE = 4096
 _TITLE_CACHE_SIZE = 512
@@ -28,8 +30,9 @@ class MessageWatch:
     """
 
     def __init__(self, client: TelegramClient) -> None:
-        self._events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._events = _BoundedUpdateQueue(maxsize=_SEEN_CACHE_SIZE)
         self._seen: OrderedDict[tuple[Any, Any], None] = OrderedDict()
+        self._lock = threading.Lock()
         self._subscription = client.on_update(self._offer)
 
     def _offer(self, event: dict[str, Any]) -> None:
@@ -37,12 +40,13 @@ class MessageWatch:
             return
         message = event.get("message") or {}
         key = (message.get("chat_id"), message.get("id"))
-        if key in self._seen:
-            return
-        self._seen[key] = None
-        while len(self._seen) > _SEEN_CACHE_SIZE:
-            self._seen.popitem(last=False)
-        self._events.put(event)
+        with self._lock:
+            if key in self._seen:
+                return
+            self._seen[key] = None
+            while len(self._seen) > _SEEN_CACHE_SIZE:
+                self._seen.popitem(last=False)
+        self._events.put_drop_oldest(event)
 
     def seed_from_shared_queue(self, client: TelegramClient) -> None:
         """Offer whatever the shared queue already holds (dispatched before
@@ -72,8 +76,8 @@ class MessageWatch:
 
 def follow(client: TelegramClient, *, timeout: float = 3600.0) -> Iterator[dict[str, Any]]:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        event = client.next_update(timeout=1.0)
+    while (remaining := deadline - time.monotonic()) > 0:
+        event = client.next_update(timeout=min(1.0, remaining))
         if event is None:
             continue
         yield event
@@ -118,7 +122,17 @@ def watch_messages(
     """
     from tdelegram.api.users import SenderNames
 
-    regex = re.compile(pattern, re.IGNORECASE) if pattern else None
+    if count is not None and count <= 0:
+        raise ValueError(f"count must be positive, got {count!r}.")
+    if timeout is not None and timeout <= 0:
+        raise ValueError(f"timeout must be positive, got {timeout!r}.")
+    if pattern:
+        try:
+            regex: re.Pattern[str] | None = re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"Invalid match pattern: {exc}") from None
+    else:
+        regex = None
     folded = [term.casefold() for term in terms or []]
     names = SenderNames(client)
     titles: OrderedDict[int, str | None] = OrderedDict()
@@ -139,8 +153,15 @@ def watch_messages(
         for watched in sorted(chat_ids or ()):
             client.call("openChat", {"chat_id": watched})
             opened.append(watched)
-        while deadline is None or time.monotonic() < deadline:
-            event = watch.next(timeout=0.5)
+        while True:
+            if deadline is None:
+                step = 0.5
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                step = min(0.5, remaining)
+            event = watch.next(timeout=step)
             if event is None:
                 continue
             message = event.get("message") or {}
@@ -159,7 +180,7 @@ def watch_messages(
                     continue
             if regex is not None and not regex.search(text):
                 continue
-            record = names.label(normalize.message_record(message))
+            chat_title: str | None = None
             if isinstance(chat_id, int):
                 if chat_id in titles:
                     titles.move_to_end(chat_id)
@@ -170,9 +191,10 @@ def watch_messages(
                         titles[chat_id] = None
                     while len(titles) > _TITLE_CACHE_SIZE:
                         titles.popitem(last=False)
-                record["chat_title"] = titles[chat_id]
-            else:
-                record["chat_title"] = None
+                chat_title = titles[chat_id]
+                names.seed_chat(chat_id, chat_title)
+            record = names.label(normalize.message_record(message))
+            record["chat_title"] = chat_title
             yield record
             matched += 1
             if count is not None and matched >= count:

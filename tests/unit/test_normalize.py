@@ -708,3 +708,66 @@ def test_render_entities_deep_nesting_and_partial_overlap() -> None:
     # underline overlaps (py 3..6) so skipped; strikethrough is "de" (py 4..6).
     assert render_entities(formatted) == "*a😀_bc_~de~*f"
 
+
+def test_render_entities_supports_pre_code_and_spoiler_and_validates_mode() -> None:
+    import pytest
+
+    from tdelegram.entities import render_entities
+
+    code_block = {
+        "text": "x_1 = a*b",
+        "entities": [
+            {
+                "offset": 0,
+                "length": 9,
+                "type": {"@type": "textEntityTypePreCode", "language": "python"},
+            }
+        ],
+    }
+    assert render_entities(code_block, "markdown") == "```python\nx_1 = a*b\n```"
+    assert (
+        render_entities(code_block, "html")
+        == '<pre><code class="language-python">x_1 = a*b</code></pre>'
+    )
+    bare_code = {
+        "text": "a < b",
+        "entities": [
+            {
+                "offset": 0,
+                "length": 5,
+                "type": {"@type": "textEntityTypePreCode", "language": ""},
+            }
+        ],
+    }
+    assert render_entities(bare_code, "html") == "<pre>a &lt; b</pre>"
+    spoiler = {
+        "text": "secret",
+        "entities": [{"offset": 0, "length": 6, "type": {"@type": "textEntityTypeSpoiler"}}],
+    }
+    assert render_entities(spoiler, "markdown") == "||secret||"
+    assert render_entities(spoiler, "html") == "<tg-spoiler>secret</tg-spoiler>"
+    with pytest.raises(ValueError, match="Unknown render mode"):
+        render_entities(spoiler, "rst")
+
+
+def test_formatted_text_and_reactions_handle_unexpected_shapes() -> None:
+    from tdelegram import normalize
+
+    assert normalize.formatted_text("raw string") == ""
+    assert normalize.entities_of("raw string") == []
+    msg = {
+        "interaction_info": {
+            "reactions": {
+                "reactions": [
+                    {"type": {"@type": "reactionTypePaid"}, "total_count": 2},
+                    {"type": {"@type": "reactionTypeFuture"}, "total_count": 1},
+                ]
+            }
+        }
+    }
+    assert normalize.reactions_of(msg) == [
+        {"reaction": "paid", "count": 2},
+        {"reaction": "reactionTypeFuture", "count": 1},
+    ]
+
+

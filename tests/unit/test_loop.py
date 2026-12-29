@@ -399,3 +399,117 @@ def test_call_batch_refuses_writes_and_cleans_up_on_error() -> None:
         assert pending_count(loop_for(silent)) == 0
         assert abandoned_count(loop_for(silent)) == 1
 
+
+def test_close_fails_in_flight_requests_immediately() -> None:
+    import json as _json
+    import threading
+
+    class SilentChat(FakeTransport):
+        def send(self, client_id: int, request: str) -> None:
+            req = _json.loads(request)
+            if req.get("@type") == "getChat":
+                return  # never reply
+            super().send(client_id, request)
+
+    transport = SilentChat()
+    client = TelegramClient(transport, default_timeout=10.0)
+    errors: list[BaseException] = []
+    started = threading.Event()
+
+    def _worker() -> None:
+        started.set()
+        try:
+            client.call("getChat", {"chat_id": 1}, timeout=10.0)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    started.wait(timeout=2.0)
+    deadline = time.monotonic() + 2.0
+    while pending_count(loop_for(transport)) == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    t0 = time.monotonic()
+    client.close()
+    thread.join(timeout=2.0)
+    assert time.monotonic() - t0 < 2.0
+    assert errors and isinstance(errors[0], RuntimeError)
+    assert "closed" in str(errors[0])
+
+
+def test_abandon_ignores_already_dispatched_extra() -> None:
+    transport = FakeTransport()
+    transport.add_simple_response("getMe", {"@type": "user", "id": 1})
+    with TelegramClient(transport) as client:
+        loop = loop_for(transport)
+        client.call("getMe", {})
+        loop.abandon("r1")
+        assert abandoned_count(loop) == 0
+
+
+def test_call_batch_tolerant_reraises_auth_error() -> None:
+    import pytest
+
+    from tdelegram.errors import AuthError
+
+    transport = FakeTransport()
+    transport.add_simple_response(
+        "getChat", {"@type": "error", "code": 401, "message": "AUTH_KEY_UNREGISTERED"}
+    )
+    with TelegramClient(transport) as client:
+        with pytest.raises(AuthError):
+            client.call_batch_tolerant([("getChat", {"chat_id": 1}), ("getChat", {"chat_id": 2})])
+        assert pending_count(loop_for(transport)) == 0
+
+
+def test_call_batch_shares_chunk_timeout_instead_of_multiplying() -> None:
+    import json as _json
+
+    class SilentAll(FakeTransport):
+        def send(self, client_id: int, request: str) -> None:
+            req = _json.loads(request)
+            if req.get("@type") == "getChat":
+                return
+            super().send(client_id, request)
+
+    transport = SilentAll()
+    with TelegramClient(transport, read_concurrency=4, default_timeout=0.2) as client:
+        t0 = time.monotonic()
+        results = client.call_batch_tolerant(
+            [("getChat", {"chat_id": i}) for i in range(1, 5)], timeout=0.2
+        )
+        elapsed = time.monotonic() - t0
+        assert results == [None, None, None, None]
+        # Shared chunk deadline: ~0.2s total, not 4 * 0.2s = 0.8s.
+        assert elapsed < 0.55
+        assert pending_count(loop_for(transport)) == 0
+
+
+def test_call_batch_deduplicates_simultaneous_flood_wait_sleeps() -> None:
+    import pytest
+
+    from tdelegram import client as client_module
+
+    mp = pytest.MonkeyPatch()
+    sleeps: list[float] = []
+    mp.setattr(client_module, "sleep_retry", lambda d: sleeps.append(d))
+    try:
+        attempts: dict[int, int] = {}
+
+        def _answer(req: dict[str, object]) -> dict[str, object]:
+            cid = int(req["chat_id"])  # type: ignore[call-overload]
+            attempts[cid] = attempts.get(cid, 0) + 1
+            if attempts[cid] == 1:
+                return {"@type": "error", "code": 429, "message": "FLOOD_WAIT_5"}
+            return {"@type": "chat", "id": cid}
+
+        transport = FakeTransport()
+        transport.add_response(lambda r: r.get("@type") == "getChat", _answer)
+        with TelegramClient(transport, read_concurrency=3) as client:
+            results = client.call_batch([("getChat", {"chat_id": i}) for i in (1, 2, 3)])
+            assert [r["id"] for r in results] == [1, 2, 3]
+            assert sleeps == [5.0]
+    finally:
+        mp.undo()
+
+

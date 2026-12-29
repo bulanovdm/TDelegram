@@ -17,7 +17,10 @@ def parse_date(value: str | None, *, end_of_day: bool = False) -> int | None:
         amount = float(text[:-1])
         unit = text[-1]
         seconds = amount * {"h": 3600, "d": 86400, "w": 604800}[unit]
-        return int((datetime.now(timezone.utc) - timedelta(seconds=seconds)).timestamp())
+        try:
+            return int((datetime.now(timezone.utc) - timedelta(seconds=seconds)).timestamp())
+        except (OverflowError, OSError) as exc:
+            raise ValueError(f"Date offset {value!r} is out of range.") from exc
     try:
         parsed = datetime.fromisoformat(text.replace("z", "+00:00"))
     except ValueError as exc:
@@ -55,7 +58,10 @@ def parse_future(value: str) -> int:
     match = _AHEAD_RE.fullmatch(text)
     if match:
         seconds = float(match.group(1)) * _UNIT_SECONDS[match.group(2).lower()]
-        moment: int | None = int((now + timedelta(seconds=seconds)).timestamp())
+        try:
+            moment: int | None = int((now + timedelta(seconds=seconds)).timestamp())
+        except (OverflowError, OSError) as exc:
+            raise ValueError(f"Schedule offset {value!r} is out of range.") from exc
     else:
         moment = parse_date(text)
     # Checked for both forms: `0m`, or an offset int() truncates to this very
