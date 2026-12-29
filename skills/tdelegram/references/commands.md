@@ -29,7 +29,7 @@ Placed before the subcommand: `tdelegram --format json chat list`.
 | `--profile NAME` | profile under `~/.tdelegram/` (default `default`) |
 | `--session-dir PATH` | use this directory as the profile directory |
 | `--format jsonl\|json\|table\|text` | `jsonl` default; `text` is plain lines for reading or a screen reader; never parse `table` or `text` |
-| `--output FILE` | write to a file instead of stdout — appends for `jsonl`/`text`/`table`; for `json`, one fresh streamed array (the file is truncated first) |
+| `--output FILE` | write to a file instead of stdout (`~` is expanded) — appends for `jsonl`/`text`/`table`; for `json`, one fresh streamed array (the file is truncated first) |
 | `--yes` | perform mutating operations rather than previewing |
 | `--verbose` | extra diagnostics on stderr (library path, profile dir) |
 | `--no-retry` | disable automatic `FloodWait` retry on reads |
@@ -66,7 +66,9 @@ Placed before the subcommand: `tdelegram --format json chat list`.
 newer messages, then whatever an earlier run did not reach — so it doubles as a
 backup you keep current and as a resumable download of a long history. Records
 are written as fetched, so sort on `message_id` when order matters. `--media`
-saves files to `DIR/media/`, except where the chat forbids saving content.
+saves files to `DIR/media/`, except where the chat forbids saving content; if a
+cached media file fails to copy (for example after TDLib evicted it), the
+message records `media_error` rather than aborting the export.
 
 Chat references accept `@handle`, a bare handle, a numeric id (negative for
 groups and channels), or `me` / `self` / `saved` for Saved Messages.

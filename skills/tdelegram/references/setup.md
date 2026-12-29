@@ -233,7 +233,10 @@ each flag offers, and how the preview-then-`confirm=true` step works.
 
 Resolution order is explicit argument → environment → OS keychain → a `0600`
 file → an interactive prompt. Whatever is typed at a prompt is
-saved to the keychain, so the prompt happens once.
+saved to the keychain, so the prompt happens once. Keychain lookups and writes
+time out after 10 seconds and fall back cleanly, so a locked desktop keyring
+does not hang headless runs. Profile directories (`~/.tdelegram/profiles/<name>/`,
+`tdlib/`, `files/`) are created and tightened to owner-only `0700` permissions.
 
 Storage is split by what the secret belongs to. Application credentials
 (`api_id`, `api_hash`) identify the app and are shared across profiles. The

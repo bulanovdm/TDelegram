@@ -57,6 +57,9 @@ refuses (`error.code` 403).
 - `wait_for_messages` waits for messages that arrive *after* it starts and returns as
   soon as `count` match or `timeout_seconds` (at most 300) pass. Anything that arrived
   earlier is `get_unread` or `get_chat_history`. Only one wait runs at a time.
+- `download_media` returns a normalized file record (`file_id`, `path`, `size`,
+  `completed`, `downloaded_size`, `remote_id`), matching `tdelegram media download`,
+  and returns only once the download is confirmed complete.
 - Chats are `@username`, a numeric id (negative for groups and channels) or `me`. Dates
   are `7d`, `24h` or ISO-8601.
 - `tdelegram_describe` shows a method's parameters and its verdict;

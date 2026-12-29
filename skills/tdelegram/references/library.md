@@ -20,12 +20,13 @@ CLI is a thin layer over exactly these calls.
 ```python
 from tdelegram.auth import ConsoleCredentialProvider, run_auth
 from tdelegram.client import TelegramClient
-from tdelegram.config import default_base_dir, discover_library
+from tdelegram.config import default_base_dir, discover_library, ensure_private_dir
 from tdelegram.transport import TdJsonTransport
 
 profile = default_base_dir() / "profiles" / "default"
-(profile / "tdlib").mkdir(parents=True, exist_ok=True)
-(profile / "files").mkdir(parents=True, exist_ok=True)
+ensure_private_dir(profile)
+ensure_private_dir(profile / "tdlib")
+ensure_private_dir(profile / "files")
 client = TelegramClient(TdJsonTransport(discover_library()))
 run_auth(
     client,
@@ -120,7 +121,10 @@ handshake methods. Do not route ordinary calls through it.
 `client.call_batch()` and `client.call_batch_tolerant()` run read-only
 requests concurrently (up to `read_concurrency`). Every item passes the gate
 before any request is sent, so any write, destructive, or unknown method
-refuses the whole batch.
+refuses the whole batch. Each chunk shares one timeout budget and deduplicates
+simultaneous `FloodWait` sleeps; `call_batch_tolerant()` returns `None` for
+per-item errors except `AuthError` (`401`), which always re-raises so callers
+detect revoked sessions.
 
 ## Domain modules
 
@@ -150,6 +154,8 @@ string into an `int` — use it before passing a chat into a raw `call()`. It
 also accepts an `int` already resolved, with no lookup: confirmation flows
 freeze a target that way (resolve once, before the gate) so a `@username`
 re-registered between preview and confirmation cannot retarget the call.
+`chats.resolve(client, ref)` always returns the full TDLib chat object,
+fetching via `getChat` when given an `int`.
 
 `messages.forward()` waits for delivery by default (`wait=True, timeout=30`):
 confirmed copies come back under `messages`, undelivered ones under
